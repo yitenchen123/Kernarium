@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#if FEEDBACK_MAIL || TIP_JAR || APP_REVIEW
+#if FEEDBACK_MAIL
 
 import AndariumCore
 import AndariumCoreTestSupport
@@ -9,18 +9,14 @@ import Testing
 import UIKit
 @testable import Andarium
 
-/// Home's one toolbar menu: Info, and each feature that is compiled in and
-/// available. A build that has all three features answers every combination of
-/// them; a build with fewer answers its own; a build with none has no menu and
-/// is not here (`HomePlainInfoTests`).
+/// Home's one toolbar menu: Info, and Send feedback where the build names a
+/// receiver. A build without one has no menu and is not here
+/// (`HomePlainInfoTests`).
 @MainActor
 @Suite(.serialized)
 struct HomeMenuTests {
-    #if TIP_JAR
-    private static let arranged = TipJarProductsFixture.arranged
-    #endif
 
-    private func model(guest: Bool = true, feedback: Bool = true, review: Bool = true, tips: Bool = true) -> AppModel {
+    private func model(guest: Bool = true, feedback: Bool = true) -> AppModel {
         let host = HostDevice(
             name: "iPhone", processorCount: 6, memory: MemoryPolicy(maximumsMiB: [4096]), freeStorageBytes: 40_000_000_000
         )
@@ -32,15 +28,7 @@ struct HomeMenuTests {
         model.launchApplied = true
         model.driver = StubDriver(plan: .normal)
         model.phase = .home
-        #if FEEDBACK_MAIL
         model.feedbackServices.address = { feedback ? "feedback@example.com" : nil }
-        #endif
-        #if APP_REVIEW
-        model.reviewServices.link = { review ? ReviewLink(identifier: "id1234567890") : nil }
-        #endif
-        #if TIP_JAR
-        model.tipJarServices.products = { tips ? Self.arranged : nil }
-        #endif
         return model
     }
 
@@ -52,72 +40,20 @@ struct HomeMenuTests {
         return condition()
     }
 
-    /// What this build's menu holds when every feature it compiled in is configured: on Home with
-    /// a virtual machine all of them, on Welcome (none set up yet) Info and Send feedback only.
-    private func expectedItems(onHome: Bool) -> [HomeMenuItem] {
-        var items: [HomeMenuItem] = [.info]
-        #if FEEDBACK_MAIL
-        items.append(.sendFeedback)
-        #endif
-        if onHome {
-            #if APP_REVIEW
-            items.append(.reviewOnAppStore)
-            #endif
-            #if TIP_JAR
-            items.append(.buyMeTokens)
-            #endif
-        }
-        return items
-    }
+    /// What the menu holds where the receiver is configured: on Home and on Welcome (no virtual
+    /// machine set up yet) alike.
+    private let expectedItems: [HomeMenuItem] = [.info, .sendFeedback]
 
-    /// Where this build has a menu at all: Welcome has one only with Send feedback.
-    nonisolated static var places: [Bool] {
-        #if FEEDBACK_MAIL
-        [true, false]
-        #else
-        [true]
-        #endif
-    }
+    /// Where the menu is: Home, and Welcome, which has Send feedback too.
+    nonisolated static var places: [Bool] { [true, false] }
 
     // MARK: What the menu holds
 
-    #if FEEDBACK_MAIL && TIP_JAR && APP_REVIEW
-    /// All three features: the eight combinations, in the order the menu shows them.
-    @Test func theMenuFollowsTheFeaturesInEachOfTheEightCombinations() {
-        for feedback in [false, true] {
-            for review in [false, true] {
-                for tips in [false, true] {
-                    var expected: [HomeMenuItem] = [.info]
-                    if feedback { expected.append(.sendFeedback) }
-                    if review { expected.append(.reviewOnAppStore) }
-                    if tips { expected.append(.buyMeTokens) }
-                    #expect(
-                        model(feedback: feedback, review: review, tips: tips).homeMenuItems == expected,
-                        "feedback \(feedback), review \(review), tips \(tips)")
-                }
-            }
-        }
-        #expect(model().homeMenuItems == [.info, .sendFeedback, .reviewOnAppStore, .buyMeTokens])
-    }
-
-    /// Welcome, before a virtual machine is set up: Send feedback is there, the other two never are.
-    @Test func onWelcomeTheMenuHoldsInfoAndSendFeedbackAndNothingElse() {
-        for review in [true, false] {
-            for tips in [true, false] {
-                #expect(
-                    model(guest: false, feedback: true, review: review, tips: tips).homeMenuItems == [.info, .sendFeedback])
-                #expect(model(guest: false, feedback: false, review: review, tips: tips).homeMenuItems == [.info])
-            }
-        }
-    }
-    #endif
-
-    /// Whatever the build compiled in: each item is there exactly where its feature is configured
-    /// and, for the two that need a virtual machine, where one is set up.
+    /// Send feedback is there where the receiver is configured, with a virtual machine set up or not.
     @Test func eachItemIsThereWhereItsFeatureIsAvailable() {
-        #expect(model().homeMenuItems == expectedItems(onHome: true))
-        #expect(model(guest: false).homeMenuItems == expectedItems(onHome: false))
-        #expect(model(feedback: false, review: false, tips: false).homeMenuItems == [.info])
+        #expect(model().homeMenuItems == expectedItems)
+        #expect(model(guest: false).homeMenuItems == expectedItems)
+        #expect(model(feedback: false).homeMenuItems == [.info])
     }
 
     @Test func eachItemDoesWhatItsEntranceDid() {
@@ -125,28 +61,13 @@ struct HomeMenuTests {
         model.choose(.info)
         #expect(model.sheet == .info)
         model.sheet = nil
-        #if FEEDBACK_MAIL
         model.choose(.sendFeedback)
         #expect(model.feedbackSheetOpen)
         #expect(model.sheet == nil, "Send feedback is its own sheet, not a page of Info")
         model.feedbackSheetOpen = false
-        #endif
-        #if APP_REVIEW
-        var opened: [URL] = []
-        model.reviewServices.open = { opened.append($0) }
-        model.choose(.reviewOnAppStore)
-        #expect(opened.map(\.absoluteString) == ["https://apps.apple.com/app/id1234567890?action=write-review"])
-        #expect(model.sheet == nil, "the item opens the App Store, not a sheet")
-        #endif
-        #if TIP_JAR
-        model.choose(.buyMeTokens)
-        #expect(model.tipJarSheetOpen)
-        model.tipJarSheetOpen = false
-        #endif
         #expect(model.sheet == nil)
     }
 
-    #if FEEDBACK_MAIL
     /// The words of the menu are in every language the application ships: Info and Send feedback.
     @Test(arguments: ["ja", "zh-Hans", "zh-Hant"])
     func theMenuSaysItsItemsInEachLanguage(language: String) {
@@ -158,7 +79,6 @@ struct HomeMenuTests {
         #expect(sendFeedback != "Send feedback" && !sendFeedback.isEmpty, "\(language) says Send feedback in English")
         #expect(!sendFeedback.contains("\u{2026}"), "the menu item carries no ellipsis")
     }
-    #endif
 
     // MARK: The real toolbar
 
@@ -192,13 +112,14 @@ struct HomeMenuTests {
         #expect(items.filter { $0.menu != nil }.count == 1, "one menu, not one per feature")
         #expect(items.count == 1, "Info is in the menu, not beside it")
         #expect(items.first?.title == "Info" || items.first?.accessibilityLabel == "Info", "it reads Info: \(ToolbarProbe.describe(under: controller))")
-        #expect(model.homeMenuItems == expectedItems(onHome: onHome), "the menu holds Info, then the features in their order")
+        #expect(model.homeMenuItems == expectedItems, "the menu holds Info, then the features in their order")
     }
 
     /// What VoiceOver finds in the navigation bar: buttons labelled Info (the bar's button and
     /// the control inside it), which are the menu's control (a hint on a toolbar menu never
-    /// reaches it, so the label carries the meaning). On a Mac the control inside the bar's
-    /// button is named for its symbol, in lower case: "info".
+    /// reaches it, so the label carries the meaning). On a Mac, and before iOS 27, the control
+    /// inside the bar's button is named for its symbol, in lower case: "info"; the bar's own
+    /// button keeps the label the application gives it.
     @Test func voiceOverFindsTheMenuAsTheInfoButton() async throws {
         let model = model()
         let (controller, lease) = try await host(model)
@@ -208,27 +129,32 @@ struct HomeMenuTests {
         }
         try #require(shown, "the toolbar shows a menu")
         try await Task.sleep(for: .milliseconds(500))
-        let top = ToolbarProbe.elements(in: lease.window)
-        let buttons = top.filter { $0.traits.contains(.button) && $0.top < 100 }
+        // The bar: the band at the top of the window and, where the system stands the bar's buttons
+        // in a column outside the safe area (the folding iPhone's cover: the strip beside the camera,
+        // below the status bar), that column.
+        let window = lease.window
+        let safe = UIAccessibility.convertToScreenCoordinates(window.bounds.inset(by: window.safeAreaInsets), in: window)
+        let top = ToolbarProbe.elements(in: window, above: .infinity)
+            .filter { $0.top < 100 || $0.object.accessibilityFrame.minX >= safe.maxX }
+        let buttons = top.filter { $0.traits.contains(.button) }
         let onMac = ProcessInfo.processInfo.isiOSAppOnMac
+        var namedBySymbol = onMac
+        if #unavailable(iOS 27.0) { namedBySymbol = true }
         #expect(
-            !buttons.isEmpty && buttons.allSatisfy { onMac ? $0.label.lowercased() == "info" : $0.label == "Info" },
-            "the bar: \(top.map(\.description))")
+            !buttons.isEmpty && buttons.allSatisfy { namedBySymbol ? $0.label.lowercased() == "info" : $0.label == "Info" },
+            "the bar: \(top.map(\.description)); its buttons: \(buttons.map(\.description))")
+        if !onMac {
+            #expect(
+                buttons.contains { $0.label == "Info" },
+                "the bar's own button is labelled Info: \(buttons.map(\.description))")
+        }
     }
 
     /// What VoiceOver reads for an item of the menu, in English.
     private func spoken(_ item: HomeMenuItem) -> String {
         switch item {
         case .info: "Info"
-        #if FEEDBACK_MAIL
         case .sendFeedback: "Send feedback"
-        #endif
-        #if APP_REVIEW
-        case .reviewOnAppStore: "Review on the App Store"
-        #endif
-        #if TIP_JAR
-        case .buyMeTokens: String(localized: TipJarWords.name)
-        #endif
         }
     }
 
@@ -293,7 +219,7 @@ struct HomeMenuTests {
 
     /// With nothing configured there is nothing for a menu to hold beside Info: the plain button again.
     @Test func withNothingConfiguredInfoIsThePlainButtonAgain() async throws {
-        let model = model(feedback: false, review: false, tips: false)
+        let model = model(feedback: false)
         let (controller, lease) = try await host(model)
         defer { lease.give() }
         try await Task.sleep(for: .seconds(1))
@@ -301,19 +227,6 @@ struct HomeMenuTests {
         expectPlainInfo(controller)
     }
 
-    #if TIP_JAR || APP_REVIEW
-    /// On Welcome the review and tip items never show, so without Send feedback Info is plain there.
-    @Test func withNothingAvailableOnWelcomeInfoIsThePlainButtonAgain() async throws {
-        let model = model(guest: false, feedback: false, review: true, tips: true)
-        let (controller, lease) = try await host(model)
-        defer { lease.give() }
-        try await Task.sleep(for: .seconds(1))
-        #expect(model.homeMenuItems == [.info])
-        expectPlainInfo(controller)
-    }
-    #endif
-
-    #if FEEDBACK_MAIL
     @Test func sendFeedbackOpensOverHomeFromTheMenu() async throws {
         let model = model()
         let (controller, lease) = try await host(model)
@@ -323,26 +236,9 @@ struct HomeMenuTests {
         model.feedbackSheetOpen = false
         #expect(await eventually { controller.presentedViewController == nil })
     }
-    #endif
-
-    #if TIP_JAR
-    @Test func buyMeTokensOpensOverHomeFromTheMenuAndNeverByItself() async throws {
-        let model = model()
-        let (controller, lease) = try await host(model)
-        defer { lease.give() }
-        // Nothing prompts: Home stays as it is while the app waits.
-        try await Task.sleep(for: .seconds(2))
-        #expect(controller.presentedViewController == nil && !model.tipJarSheetOpen)
-        model.choose(.buyMeTokens)
-        #expect(await eventually { controller.presentedViewController != nil }, "the sheet is over Home")
-        model.tipJarSheetOpen = false
-        #expect(await eventually { controller.presentedViewController == nil })
-    }
-    #endif
 
     // MARK: Info
 
-    #if FEEDBACK_MAIL
     private func nodes(in node: NSObject, depth: Int = 0) -> [NSObject] {
         guard depth < 64 else { return [] }
         var children = (node.accessibilityElements ?? []).compactMap { $0 as? NSObject }
@@ -370,7 +266,6 @@ struct HomeMenuTests {
         #expect(!identifiers.contains("info-send-feedback"), "\(identifiers)")
         #expect(labels.contains("Acknowledgements"), "Info still lists Acknowledgements: \(labels)")
     }
-    #endif
 }
 
 #endif

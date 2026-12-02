@@ -4,6 +4,7 @@
 
 #include "gpu_vhost_user_server.hpp"
 #include "guest_end.hpp"
+#include "held_waiters.hpp"
 #include "platform/descriptor.hpp"
 #include "request_gate.hpp"
 #include "unique_descriptor.hpp"
@@ -79,9 +80,21 @@ public:
         service_ = makeService();
     }
 
+    /* A service that goes without stop() does not leave the process's
+     * background hold set for the next one. */
+    ~Implementation()
+    {
+        if (backgroundHeld_.exchange(false))
+            VirglRenderer::setBackgroundHeld(false);
+    }
+
+    Implementation(const Implementation&) = delete;
+    Implementation& operator=(const Implementation&) = delete;
+
     bool holdRequests(std::chrono::milliseconds budget) noexcept
     {
         const bool quiet = requestGate_->hold(budget);
+        setBackgroundHeld(true);
         /* A hold placed after the guest said it is ending finds a guest that
          * can no longer stop for want of its GPU: it discards as well. Either
          * this sees the guest's end, or the guest's end sees this hold. */
@@ -90,8 +103,23 @@ public:
         return quiet;
     }
 
+    RequestGate::QuietHold holdRequestsWhenQuiet(
+        std::chrono::milliseconds quiet,
+        RequestGate::Clock::time_point deadline,
+        std::chrono::milliseconds drain) noexcept
+    {
+        const auto result = requestGate_->holdWhenQuiet(quiet, deadline, drain);
+        setBackgroundHeld(true);
+        /* As for holdRequests(): a hold that lands after the guest said it
+         * is ending discards too. */
+        if (guestEnded_.load())
+            (void)requestGate_->discard();
+        return result;
+    }
+
     void releaseRequests() noexcept
     {
+        setBackgroundHeld(false);
         requestGate_->release();
     }
 
@@ -122,6 +150,14 @@ public:
         if (!display_)
             return std::nullopt;
         return display_->statistics();
+    }
+
+    std::optional<std::uint32_t> displayRefreshRate() const noexcept
+    {
+        std::lock_guard lock(displayMutex_);
+        if (!display_)
+            return std::nullopt;
+        return display_->refreshRate();
     }
 
     std::optional<std::uint64_t> memoryRefusals() const noexcept
@@ -155,6 +191,14 @@ public:
             memory.usageBytes = pool->usageBytes;
         }
         return memory;
+    }
+
+    std::size_t heldWaiters(std::span<ProcessIdentity> out) const noexcept
+    {
+        std::lock_guard lock(displayMutex_);
+        if (!display_)
+            return 0;
+        return heldWaiterProcesses(*requestGate_, display_->graphicsLedger(), out);
     }
 
     std::string takeConnectionName()
@@ -221,6 +265,8 @@ public:
             if (service_)
                 service_->stop();
         }
+        /* The next service starts with its gate open. */
+        setBackgroundHeld(false);
         /* The display goes with the service; the last reference to it is the
          * connection's, which has just ended. */
         std::shared_ptr<Display> display;
@@ -237,6 +283,12 @@ public:
     }
 
 private:
+    void setBackgroundHeld(bool held) noexcept
+    {
+        backgroundHeld_.store(held);
+        VirglRenderer::setBackgroundHeld(held);
+    }
+
     /* The guest said it is ending. Runs on the guest kernel's thread, which
      * the guest's shutdown depends on, so it only flags the end and turns a
      * closed gate to discarding. */
@@ -310,7 +362,8 @@ private:
                 options_.dotsPerInch,
                 options_.pointerMode,
                 options_.autoResizeGuest,
-                options_.offscreen);
+                options_.offscreen,
+                options_.refreshRate);
             /* A client that connects before this is not counted, which a
              * client of a display that was just made cannot tell. */
             display->setClientObserver(options_.clientObserver);
@@ -365,6 +418,8 @@ private:
         std::make_shared<RequestGate>()};
     /* Whether the connection's guest has said it is ending. */
     std::atomic_bool guestEnded_ {};
+    /* This service set the process's background hold (setBackgroundHeld). */
+    std::atomic_bool backgroundHeld_ {};
     /* After the gate and the flag it acts on. */
     uml::device::GuestEndRegistration guestEndRegistration_ {
         &Implementation::guestEnded, this};
@@ -415,6 +470,14 @@ bool InProcessGpuService::holdRequests(
     return implementation_->holdRequests(budget);
 }
 
+RequestGate::QuietHold InProcessGpuService::holdRequestsWhenQuiet(
+    std::chrono::milliseconds quiet,
+    RequestGate::Clock::time_point deadline,
+    std::chrono::milliseconds drain) noexcept
+{
+    return implementation_->holdRequestsWhenQuiet(quiet, deadline, drain);
+}
+
 void InProcessGpuService::releaseRequests() noexcept
 {
     implementation_->releaseRequests();
@@ -436,6 +499,12 @@ std::optional<Display::GuestScanoutMode> InProcessGpuService::guestScanoutMode()
     return implementation_->guestScanoutMode();
 }
 
+std::size_t InProcessGpuService::heldWaiters(
+    std::span<ProcessIdentity> out) const noexcept
+{
+    return implementation_->heldWaiters(out);
+}
+
 std::optional<std::uint16_t> InProcessGpuService::vncPort() const noexcept
 {
     return implementation_->vncPort();
@@ -445,6 +514,12 @@ std::optional<DisplayStatistics> InProcessGpuService::displayStatistics()
     const noexcept
 {
     return implementation_->displayStatistics();
+}
+
+std::optional<std::uint32_t> InProcessGpuService::displayRefreshRate()
+    const noexcept
+{
+    return implementation_->displayRefreshRate();
 }
 
 std::optional<std::uint64_t> InProcessGpuService::memoryRefusals()

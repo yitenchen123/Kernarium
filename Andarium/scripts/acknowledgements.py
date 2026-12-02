@@ -25,7 +25,20 @@ digest `artifact.json` records, so the generator verifies the artifact, takes
 each distinct notice once and lists them as the texts of one project that is
 shown only on the page of Android Open Source Project and only when the
 application embeds the framework (`parent`, `requires_framework`). The
-paragraph above the row is the application's own text.
+paragraph above the row is the application's own text. The resource records
+that digest as `generated_from.aot_licences_sha256`, so the archive check
+(scripts/check-embedded-artifacts.py --acknowledgements) refuses a list made
+from the notices of another artifact than the accepted one, and says to run
+this script again.
+
+Magisk and BusyBox: the Android release may carry Magisk's files (root) and,
+with them, BusyBox. Their projects are shown only where the release carries
+root (`requires_root`, which the application answers from the release it
+carries). Magisk's license text is the GPL-3.0 and is taken from two upstream
+projects' own copies, which must agree byte for byte after line-ending
+normalisation (GPL3_COPIES); BusyBox's is the GPL-2.0 text shared with the
+kernel. Each page says where the source of both is available: the Magisk
+project, at the tag of the version the release carries (MAGISK_VERSION).
 
 Coverage is measured against what the application embeds: the frameworks in
 Andarium/Andarium.xcodeproj and the components of the iOS device prefixes'
@@ -54,13 +67,17 @@ import release_artifact  # noqa: E402
 RESOURCE = ROOT / "Andarium/Andarium/Shared/Acknowledgements.json"
 PROJECT_FILE = ROOT / "Andarium/Andarium.xcodeproj/project.xcproj"
 PLATFORMS = ROOT / "dependencies/platforms"
+# The iOS device prefixes whose libraries the application's runtime links.
 DEVICE_CONTRACTS = (
     "ios-device-gpu-vulkan-arm64.tsv",
     "ios-device-network-arm64.tsv",
-    "ios-device-storage-arm64.tsv",
-    "ios-device-compression-arm64.tsv",
 )
 SCHEMA = 1
+# What the resource records of the release it was generated from: the SHA-256
+# of the AOT artifact's licences.json. scripts/check-embedded-artifacts.py
+# reads the same key.
+GENERATED_FROM = "generated_from"
+AOT_LICENCES_KEY = "aot_licences_sha256"
 AOT_FRAMEWORK = "UmlArm64Aot"
 TRANSLATED_ID = "aot-libraries"
 ACCEPTED_RELEASE = "android/lineage-24/metadata/accepted-release.env"
@@ -77,18 +94,33 @@ GROUPS = [
 # under --source-root named as in dependencies/manifest.tsv, or "linux" for the
 # kernel source.
 SOURCES = {
+    "gawk": "gawk",
+    "libiconv": "libiconv",
     "vulkan-headers": "vulkan-headers",
     "mesa": "mesa",
     "libepoxy": "libepoxy",
     "virglrenderer": "virglrenderer",
     "glib-ios": "glib-ios",
-    "gptfdisk": "gptfdisk",
     "libffi": "libffi",
     "libslirp": "libslirp",
     "pcre2": "pcre2",
     "proxy-libintl": "proxy-libintl",
-    "zstd": "zstd",
 }
+
+# The version of Magisk that the Android release's root files carry, and the
+# public place where the source of Magisk and of the BusyBox it includes is
+# available at that version's tag.
+MAGISK_VERSION = "v31.1"
+MAGISK_SOURCE = "https://github.com/topjohnwu/Magisk"
+MAGISK_SOURCE_NOTICE = (
+    f"The source code of Magisk and of the BusyBox it includes, in the version Andarium carries "
+    f"({MAGISK_VERSION}), is available from the Magisk project at {MAGISK_SOURCE}, at the tag "
+    f"{MAGISK_VERSION}."
+)
+
+# Two upstream projects' own copies of the GPL-3.0 text: (source, path). They
+# must agree byte for byte after line-ending normalisation.
+GPL3_COPIES = (("gawk", "COPYING"), ("libiconv", "COPYING"))
 
 MESA_HOLDERS = (
     "Intel Corporation, Google LLC, LunarG, Inc., Collabora Ltd., Valve Corporation, "
@@ -121,6 +153,18 @@ class Texts:
         if not path.is_file():
             raise Problem(f"{path} is missing; run dependencies/prepare.sh or pass --source-root")
         return path
+
+    def agreeing(self, copies: tuple[tuple[str, str], ...]) -> str:
+        """The text of copies that must be one: every copy equal to the first
+        once line endings are normalised."""
+        found = []
+        for source, relative in copies:
+            raw = self.path(source, relative).read_bytes()
+            found.append(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+        if any(copy != found[0] for copy in found[1:]):
+            names = ", ".join(f"{source}/{relative}" for source, relative in copies)
+            raise Problem(f"the copies of one license text differ: {names}")
+        return self.read(*copies[0])
 
     def read(
         self,
@@ -227,22 +271,20 @@ def notice_title(text: str) -> str:
     raise Problem("a translated library's notice has no text")
 
 
-def translated_notices(artifact: Path) -> list[dict[str, str]]:
-    """The distinct notices the artifact's libraries state, each once, in a
-    fixed order. A notice appears under the identifier the image's NOTICE
+def notices_of(licences: dict) -> list[dict[str, str]]:
+    """The distinct notices the libraries of a licences.json state, each once,
+    in a fixed order. A notice appears under the identifier the image's NOTICE
     gives it; where one identifier has texts that differ only in white space
     (a partition's NOTICE and an APEX's), the first in sorted order stands."""
-    try:
-        release_artifact.verify(artifact, repo=ROOT, generator=False)
-        licences = json.loads((artifact / "licences.json").read_text(encoding="utf-8"))
-    except (release_artifact.ArtifactError, OSError, ValueError) as error:
-        raise Problem(f"{artifact} is not an AOT artifact: {error}") from error
     texts: dict[str, set[str]] = {}
-    for library in licences["libraries"]:
-        for notice in library["notices"]:
-            texts.setdefault(notice["id"], set()).add(notice["text"])
+    try:
+        for library in licences["libraries"]:
+            for notice in library["notices"]:
+                texts.setdefault(notice["id"], set()).add(notice["text"])
+    except (KeyError, TypeError) as error:
+        raise Problem(f"licences.json does not list the notices of its libraries: {error!r}") from error
     if not texts:
-        raise Problem(f"{artifact}/licences.json states no notice")
+        raise Problem("licences.json states no notice")
     notices = []
     for identifier, variants in texts.items():
         original = sorted(variants)[0]
@@ -250,6 +292,47 @@ def translated_notices(artifact: Path) -> list[dict[str, str]]:
         notices.append({"title": notice_title(text), "text": clean(text, text), "id": identifier})
     notices.sort(key=lambda notice: (notice["title"].lower(), notice["id"]))
     return [{"title": notice["title"], "text": notice["text"]} for notice in notices]
+
+
+def translated_notices(artifact: Path) -> tuple[list[dict[str, str]], str]:
+    """The notices the artifact's libraries state, and the SHA-256 of the
+    licences.json they were read from (the one artifact.json records, which
+    the verification has checked)."""
+    try:
+        release_artifact.verify(artifact, repo=ROOT, generator=False)
+        licences = json.loads((artifact / "licences.json").read_text(encoding="utf-8"))
+    except (release_artifact.ArtifactError, OSError, ValueError) as error:
+        raise Problem(f"{artifact} is not an AOT artifact: {error}") from error
+    try:
+        notices = notices_of(licences)
+    except Problem as error:
+        raise Problem(f"{artifact}: {error}") from error
+    return notices, release_artifact.sha256_file(artifact / "licences.json")
+
+
+def project_entry(**fields) -> dict:
+    """A project of the table, with every list it may carry."""
+    base = {"frameworks": [], "components": [], "licenses": [], "texts": []}
+    base.update(fields)
+    return base
+
+
+def translated_project(notices: list[dict[str, str]]) -> dict:
+    """The project that lists the notices of the translated libraries, shown
+    under the Android Open Source Project where UmlArm64Aot is embedded.
+    scripts/check-embedded-artifacts.py derives the entry it expects from the
+    accepted artifact through this function."""
+    return project_entry(
+        id=TRANSLATED_ID,
+        group="system",
+        parent="android",
+        requires_framework=AOT_FRAMEWORK,
+        name="Translated system libraries",
+        copyright="The Android Open Source Project and the authors of the libraries it includes",
+        license="Apache License 2.0, BSD, MIT, zlib and other licenses",
+        spdx="NOASSERTION",
+        texts=notices,
+    )
 
 
 # --- the table --------------------------------------------------------------
@@ -275,6 +358,10 @@ def shared_licenses(texts: Texts) -> dict[str, dict[str, str]]:
             "LICENSES/exceptions/Linux-syscall-note",
             after="License-Text:",
         ),
+        "gpl-3.0": {
+            "title": "GNU General Public License, Version 3",
+            "text": clean(texts.agreeing(GPL3_COPIES)),
+        },
         "lgpl-2.1": license(
             "GNU Lesser General Public License, Version 2.1",
             "glib-ios",
@@ -288,13 +375,8 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
         text = clean(texts.read(source, relative, **options))
         return {"title": title, "text": text} if title else {"text": text}
 
-    def entry(**fields) -> dict:
-        base = {"frameworks": [], "components": [], "licenses": [], "texts": []}
-        base.update(fields)
-        return base
-
     return [
-        entry(
+        project_entry(
             id="android",
             group="system",
             name="Android Open Source Project",
@@ -304,18 +386,8 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             frameworks=["UmlArm64Aot"],
             licenses=["apache-2.0"],
         ),
-        entry(
-            id=TRANSLATED_ID,
-            group="system",
-            parent="android",
-            requires_framework=AOT_FRAMEWORK,
-            name="Translated system libraries",
-            copyright="The Android Open Source Project and the authors of the libraries it includes",
-            license="Apache License 2.0, BSD, MIT, zlib and other licenses",
-            spdx="NOASSERTION",
-            texts=notices,
-        ),
-        entry(
+        translated_project(notices),
+        project_entry(
             id="lineageos",
             group="system",
             name="LineageOS",
@@ -324,7 +396,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             spdx="Apache-2.0",
             licenses=["apache-2.0"],
         ),
-        entry(
+        project_entry(
             id="linux",
             group="system",
             name="Linux",
@@ -334,7 +406,29 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             frameworks=["KRuntime_Android_6_18_4K"],
             licenses=["linux-syscall-note", "gpl-2.0"],
         ),
-        entry(
+        project_entry(
+            id="magisk",
+            group="system",
+            name="Magisk",
+            copyright="The Magisk contributors",
+            license="GNU GPL v3 or later",
+            spdx="GPL-3.0-or-later",
+            requires_root=True,
+            licenses=["gpl-3.0"],
+            texts=[{"title": "Source code", "text": MAGISK_SOURCE_NOTICE}],
+        ),
+        project_entry(
+            id="busybox",
+            group="system",
+            name="BusyBox",
+            copyright="The BusyBox contributors",
+            license="GNU GPL v2",
+            spdx="GPL-2.0-only",
+            requires_root=True,
+            licenses=["gpl-2.0"],
+            texts=[{"title": "Source code", "text": MAGISK_SOURCE_NOTICE}],
+        ),
+        project_entry(
             id="mesa",
             group="graphics",
             name="Mesa",
@@ -345,7 +439,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             components=["mesa"],
             texts=[{"text": mit_template(texts, MESA_HOLDERS)}],
         ),
-        entry(
+        project_entry(
             id="virglrenderer",
             group="graphics",
             name="virglrenderer",
@@ -355,7 +449,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             components=["virglrenderer"],
             texts=[own(None, "virglrenderer", "COPYING")],
         ),
-        entry(
+        project_entry(
             id="libepoxy",
             group="graphics",
             name="libepoxy",
@@ -365,7 +459,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             components=["libepoxy"],
             texts=[own(None, "libepoxy", "COPYING", uncomment=True)],
         ),
-        entry(
+        project_entry(
             id="vulkan-headers",
             group="graphics",
             name="Vulkan Headers",
@@ -381,7 +475,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
                 }
             ],
         ),
-        entry(
+        project_entry(
             id="venus-protocol",
             group="graphics",
             name="Venus Protocol",
@@ -391,7 +485,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             components=["venus-protocol"],
             texts=[{"text": mit_template(texts, "2020 Google LLC")}],
         ),
-        entry(
+        project_entry(
             id="glib",
             group="libraries",
             name="GLib",
@@ -401,7 +495,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             components=["glib-ios"],
             licenses=["lgpl-2.1"],
         ),
-        entry(
+        project_entry(
             id="gvdb",
             group="libraries",
             name="GVDB",
@@ -411,7 +505,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             components=["gvdb"],
             licenses=["lgpl-2.1"],
         ),
-        entry(
+        project_entry(
             id="pcre2",
             group="libraries",
             name="PCRE2",
@@ -421,7 +515,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             components=["pcre2"],
             texts=[own(None, "pcre2", "LICENCE.md", drop=r"^\|")],
         ),
-        entry(
+        project_entry(
             id="libffi",
             group="libraries",
             name="libffi",
@@ -431,7 +525,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             components=["libffi"],
             texts=[own(None, "libffi", "LICENSE")],
         ),
-        entry(
+        project_entry(
             id="proxy-libintl",
             group="libraries",
             name="proxy-libintl",
@@ -441,7 +535,7 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
             components=["proxy-libintl"],
             texts=[own("GNU Library General Public License, Version 2", "proxy-libintl", "COPYING")],
         ),
-        entry(
+        project_entry(
             id="libslirp",
             group="libraries",
             name="libslirp",
@@ -454,37 +548,22 @@ def projects(texts: Texts, notices: list[dict[str, str]]) -> list[dict]:
                 own("Other copyright holders", "libslirp", "COPYRIGHT"),
             ],
         ),
-        entry(
-            id="gptfdisk",
-            group="libraries",
-            name="GPT fdisk",
-            copyright="2009-2024 Roderick W. Smith",
-            license="GNU GPL v2",
-            spdx="GPL-2.0-only",
-            components=["gptfdisk-core"],
-            texts=[own("GNU General Public License, Version 2", "gptfdisk", "COPYING")],
-        ),
-        entry(
-            id="zstd",
-            group="libraries",
-            name="Zstandard",
-            copyright="Meta Platforms, Inc. and affiliates",
-            license="BSD 3-Clause License",
-            spdx="BSD-3-Clause",
-            frameworks=["LibZstd"],
-            components=["zstd-decompression"],
-            texts=[own(None, "zstd", "LICENSE")],
-        ),
     ]
 
 
-def build(texts: Texts, notices: list[dict[str, str]]) -> dict:
+def build(texts: Texts, notices: list[dict[str, str]], licences_sha256: str) -> dict:
     shared = shared_licenses(texts)
     table = projects(texts, notices)
     used = {name for project in table for name in project["licenses"]}
     if used != set(shared):
         raise Problem(f"shared licenses {sorted(set(shared) ^ used)} are unused or missing")
-    return {"schema": SCHEMA, "groups": GROUPS, "licenses": shared, "projects": table}
+    return {
+        "schema": SCHEMA,
+        GENERATED_FROM: {AOT_LICENCES_KEY: licences_sha256},
+        "groups": GROUPS,
+        "licenses": shared,
+        "projects": table,
+    }
 
 
 def render(document: dict) -> str:
@@ -515,6 +594,10 @@ def check_document(document: dict, frameworks: set[str], components: set[str]) -
     problems: list[str] = []
     if document.get("schema") != SCHEMA:
         problems.append(f"schema is {document.get('schema')!r}, expected {SCHEMA}")
+    generated = document.get(GENERATED_FROM)
+    digest = generated.get(AOT_LICENCES_KEY) if isinstance(generated, dict) else None
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        problems.append(f"{GENERATED_FROM}.{AOT_LICENCES_KEY} is not the SHA-256 of an AOT artifact's licences.json")
     groups = {group["id"] for group in document.get("groups", [])}
     licenses = document.get("licenses", {})
     seen: set[str] = set()
@@ -529,6 +612,8 @@ def check_document(document: dict, frameworks: set[str], components: set[str]) -
         for field in ("name", "copyright", "license", "spdx", "group"):
             if not str(project.get(field) or "").strip():
                 problems.append(f"{name}: no {field}")
+        if "requires_root" in project and project["requires_root"] is not True:
+            problems.append(f"{name}: requires_root is {project['requires_root']!r}, expected true")
         if project.get("group") not in groups:
             problems.append(f"{name}: unknown group {project.get('group')!r}")
         body = [t for t in project.get("texts", []) if str(t.get("text", "")).strip()]
@@ -607,7 +692,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"acknowledgements.py: {problem}", file=sys.stderr)
             return 1 if problems else 0
         texts = Texts(args.source_root, args.kernel_source or kernel_source_from(ROOT))
-        document = build(texts, translated_notices(aot_artifact_directory(ROOT, args.aot_artifact)))
+        notices, licences_sha256 = translated_notices(aot_artifact_directory(ROOT, args.aot_artifact))
+        document = build(texts, notices, licences_sha256)
         problems = check_document(document, embedded_frameworks(), device_components())
         if problems:
             for problem in problems:

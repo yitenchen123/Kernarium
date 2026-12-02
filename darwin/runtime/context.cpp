@@ -85,12 +85,7 @@ constexpr auto platform_default = ExecutionEngine::gadgets;
 {
 	switch (engine) {
 	case ExecutionEngine::jit:
-#ifdef UML_APP_STORE_RUNTIME
-		/* The App Store runtime has no JIT engine to enter. */
-		return nullptr;
-#else
 		return darwin_uml_jit_enter_guest;
-#endif
 	case ExecutionEngine::gadgets:
 	case ExecutionEngine::automatic:
 		return darwin_uml_static_enter_guest;
@@ -540,9 +535,37 @@ bool set_translation_cache_budget(std::size_t total_bytes,
 		total_bytes, executors, per_executor_bytes);
 }
 
-bool select_aot(AotSelection selection, const AotRelease *release) noexcept
+bool aot_in_build() noexcept
 {
-	return ::uml::cpu::select_aot(selection, release);
+	return ::uml::cpu::aot_in_build();
+}
+
+bool translation_cache_funds_aot(std::size_t total_bytes,
+	unsigned executors, std::size_t per_executor_bytes) noexcept
+{
+	return ::uml::cpu::translation_cache_funds_aot(
+		total_bytes, executors, per_executor_bytes);
+}
+
+bool select_aot(AotSelection selection, const AotRelease *release,
+	std::string_view forced_off) noexcept
+{
+	return ::uml::cpu::select_aot(selection, release, forced_off);
+}
+
+void end_aot_session() noexcept
+{
+	::uml::cpu::end_aot_session();
+}
+
+int aot_choice() noexcept
+{
+	return ::uml::cpu::aot_choice();
+}
+
+void restore_aot_choice(int choice) noexcept
+{
+	::uml::cpu::restore_aot_choice(choice);
 }
 
 bool acquire_translation_cache_run_session() noexcept
@@ -566,7 +589,6 @@ std::size_t gadget_cache_budget_for(std::size_t guest_memory_bytes,
 		executors);
 }
 
-#ifndef UML_APP_STORE_RUNTIME
 std::size_t jit_cache_budget_for(std::size_t guest_memory_bytes,
 	unsigned executors) noexcept
 {
@@ -579,6 +601,19 @@ JitMemoryStatus prepare_jit_memory(std::size_t guest_memory_bytes,
 	return ::uml::cpu::prepare_jit_memory(
 		jit_cache_budget_for(guest_memory_bytes, executors), executors,
 		per_executor_bytes);
+}
+
+bool jit_memory_prepared_for(std::size_t guest_memory_bytes,
+	unsigned executors, std::size_t per_executor_bytes) noexcept
+{
+	/* A question that changes nothing: the limit is read without the
+	 * diagnostic a malformed variable prints once. */
+	const auto budget = guest_memory::gadget_cache_budget(guest_memory_bytes,
+		static_cast<std::size_t>(
+			::uml::platform::quiet_process_memory_limit_bytes()),
+		executors);
+	return ::uml::cpu::jit_memory_prepared_for(
+		budget, executors, per_executor_bytes);
 }
 
 bool jit_debugger_attached() noexcept
@@ -595,7 +630,6 @@ std::size_t prepared_jit_region_bytes() noexcept
 {
 	return ::uml::cpu::prepared_jit_region_bytes();
 }
-#endif
 
 std::size_t set_gadget_cache_budget(std::size_t guest_memory_bytes,
 	std::size_t bytes, unsigned executors) noexcept

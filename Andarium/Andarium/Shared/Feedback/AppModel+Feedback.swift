@@ -39,8 +39,10 @@ extension AppModel {
             androidRelease: system.release,
             runningSeconds: virtualMachineRuns ? feedbackServices.runningSeconds(self) : nil,
             boot: bootingInformation(),
-            freeSpaceBytes: host.freeStorageBytes,
-            thermalState: Self.thermalName(ProcessInfo.processInfo.thermalState), heatLimitOn: heatLimitOn)
+            freeSpaceBytes: host.freeStorageBytes, memoryEntitlements: host.memoryEntitlements,
+            thermalState: Self.thermalName(ProcessInfo.processInfo.thermalState), heatLimitOn: heatLimitOn,
+            bluetooth: SendFeedbackInformation.Bluetooth(
+                switchOn: guest?.bluetooth, offered: bluetoothOffered, access: bluetoothAccess))
     }
 
     /// The virtual machine is starting: the boot screen is up and Android has
@@ -75,11 +77,7 @@ extension AppModel {
     }
 
     private static var buildConfiguration: String {
-        #if TESTFLIGHT
-        "TestFlight"
-        #elseif APP_STORE
-        "AppStore"
-        #elseif DEBUG
+        #if DEBUG
         "Debug"
         #else
         "Release"

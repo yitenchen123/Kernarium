@@ -24,6 +24,8 @@ namespace kernarium::statistics {
 struct DisplayFigures final {
     std::uint64_t presentedFrames {};
     std::uint64_t offeredFrames {};
+    /* The rate the host granted the display's mode (Display::refreshRate). */
+    std::uint32_t refreshRate {};
 };
 
 /* The device memory budget and the usage the budget refuses by, as the GPU
@@ -66,6 +68,7 @@ struct GpuMemoryFigures final {
     result.processor_time_ns = guest.guest_cpu_time_ns;
     result.presented_frames = display ? display->presentedFrames : 0U;
     result.offered_frames = display ? display->offeredFrames : 0U;
+    result.display_refresh_hz = display ? display->refreshRate : 0U;
     result.memory_bytes = guest.guest_ram_bytes;
     result.memory_held_bytes = guest.guest_ram_held_bytes;
     result.gpu_memory_refusals = memoryRefusals.value_or(0U);
@@ -120,6 +123,39 @@ struct GraphicsFigures final {
         std::copy_n(source.name.data(), length, holder.name);
     }
     result.holder_count = static_cast<std::uint32_t>(count);
+    return result;
+}
+
+/* The guest processes the GPU service says wait on the held gate, as one
+ * reading of them: the pid and a command name cut to the room it has, which
+ * leaves it a terminating null, whatever the guest chose for it. The entries
+ * past the table's room are dropped, and a process with no pid is not one the
+ * host can name. */
+struct GpuWaiterFigures final {
+    std::uint32_t pid {};
+    std::string_view command;
+};
+
+[[nodiscard]] inline kernarium_runtime_gpu_waiters gpuWaitersReading(
+    bool held, std::span<const GpuWaiterFigures> waiters) noexcept
+{
+    kernarium_runtime_gpu_waiters result {};
+    result.struct_size = sizeof(result);
+    result.held = held ? 1U : 0U;
+    std::uint32_t count = 0;
+    for (const auto& source : waiters) {
+        if (count == KERNARIUM_RUNTIME_GPU_WAITERS)
+            break;
+        if (source.pid == 0)
+            continue;
+        auto& waiter = result.waiters[count++];
+        waiter.pid = source.pid;
+        const auto length = std::min<std::size_t>(
+            source.command.size(),
+            KERNARIUM_RUNTIME_GPU_WAITER_COMMAND_BYTES - 1U);
+        std::copy_n(source.command.data(), length, waiter.command);
+    }
+    result.count = count;
     return result;
 }
 

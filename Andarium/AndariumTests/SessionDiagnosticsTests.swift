@@ -83,6 +83,29 @@ struct SessionDiagnosticsTests {
 
     // MARK: Bug report
 
+    @Test func aBugReportCarriesTheEarlierRunOnlyWhenThisProcessRetiredIt() async throws {
+        let (model, driver) = model()
+        let directory = try diagnostics()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.adoptDiagnostics(in: directory, containers: [], endedOutOfForeground: false)
+        // After the launch: a file there is not one a launch left in this run's name.
+        try write(
+            record("state ended\nend powered-off\nstatus 0\npid 4242\n", memory: "memory at 1 footprint 1 peak 1"),
+            to: directory.appendingPathComponent("earlier-run.txt"))
+        try write(
+            record("state running\nend running\nstatus 0\npid 4343\n", memory: "memory at 2 footprint 1 peak 1"),
+            to: directory.appendingPathComponent("session.txt"))
+        for retired in [false, true] {
+            let file = try TestZip.staged(entries: ["bugreport-test.txt": Data("android\n".utf8)])
+            driver.bugReport = { _ in file }
+            driver.retiredAnEarlierRun = retired
+            let report = try await model.bugReportWork()({ _ in })
+            let names = try TestZip.entries(of: report).map(\.name)
+            #expect(names.contains("andarium/session-earlier-run.txt") == retired, "retired \(retired)")
+            #expect(names.contains("andarium/session-current.txt"))
+        }
+    }
+
     @Test func aBugReportCarriesTheRecordsAndReportsWithoutTheContainer() async throws {
         let (model, driver) = model()
         let directory = try diagnostics()
@@ -120,14 +143,18 @@ struct SessionDiagnosticsTests {
         let entries = try TestZip.entries(of: file)
         #expect(entries.map(\.name) == [
             "bugreport-test.txt", "andarium/session-previous.txt", "andarium/session-current.txt",
-            "andarium/metrickit/20261108T101010Z-metrics.json",
+            "andarium/location.txt", "andarium/entitlements.txt", "andarium/metrickit/20261108T101010Z-metrics.json",
         ])
         // Android's own entry is untouched.
         #expect(entries.first?.data == Data(android.utf8))
         let text = entries.dropFirst().map { String(decoding: $0.data, as: UTF8.self) }
         #expect(text[0].contains("end guest-panic") && text[0].contains("Not locking \"<container>/"))
         #expect(text[1].contains("state running") && text[1].contains("available 3221225472"))
-        #expect(text[2].contains("cumulativeMemoryResourceLimitExitCount") && text[2].contains("<container>/Library/x"))
+        #expect(text[2].contains("location switch: off"))
+        #expect(
+            text[3] == "Memory capabilities: Increased Memory Limit not applicable, "
+                + "Extended Virtual Addressing not applicable\n")
+        #expect(text[4].contains("cumulativeMemoryResourceLimitExitCount") && text[4].contains("<container>/Library/x"))
         for entry in text {
             #expect(!entry.contains(NSHomeDirectory()) && !entry.contains(directory.path))
         }
@@ -221,7 +248,7 @@ struct SessionDiagnosticsTests {
         foreground.adoptDiagnostics(in: directory, containers: [], endedOutOfForeground: false)
         #expect(foreground.notice == .sessionEnded(SessionEndNotice(
             title: "iOS ended Andarium",
-            text: "Android was using almost all the memory iOS allows Andarium. A smaller memory size is safer.")))
+            text: "Android used almost all the memory iOS allows. A smaller size is safer.")))
 
         // Ended paused out of the foreground: the pause marker's notice stays.
         try write(nearLimit, to: current)

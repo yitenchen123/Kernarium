@@ -258,19 +258,31 @@ struct StorageTests {
         #expect(next.cores == host.processorCount)
     }
 
-    /// The serial number and eth0 address the runtime keeps beside the data disk
+    /// The serial number and eth0 address the runtime keeps beside the data disk,
+    /// and the Bluetooth address and salt it keeps in the file beside those,
     /// belong to the installation: a start, a resize and a clean shutdown leave
-    /// them, and an erase deletes them so that the next installation has values
-    /// of its own (the content is synthetic).
+    /// them, and an erase deletes them, and what a cut-short write of either
+    /// left, so that the next installation has values of its own (the content is
+    /// synthetic).
     @Test func theInstallationIdentityLastsUntilTheGuestIsErased() async throws {
         let (storage, root) = try makeStorage()
         defer { try? FileManager.default.removeItem(at: root) }
         var guest = try await storage.create(Guest.fresh(on: host))
         let content = Data(#"{"ethernet_mac": "02:aa:bb:cc:dd:ee", "schema": 1, "serialno": "0123456789abcdef"}"#.utf8)
-        let identity = storage.locations.directory.appendingPathComponent(InstanceFiles.identityFile)
-        let leftover = storage.locations.directory.appendingPathComponent(InstanceFiles.identityFile + ".tmp-77")
+        let bluetoothContent = Data(
+            (#"{"bluetooth_address": "0a:51:62:73:84:95", "bluetooth_salt": ""#
+                + String(repeating: "ab", count: 32)
+                + #"", "schema": 1, "serialno": "0123456789abcdef"}"#).utf8)
+        let directory = storage.locations.directory
+        let identity = directory.appendingPathComponent(InstanceFiles.identityFile)
+        let bluetooth = directory.appendingPathComponent(InstanceFiles.bluetoothFile)
+        let leftovers = [
+            directory.appendingPathComponent(InstanceFiles.identityFile + ".tmp-77"),
+            directory.appendingPathComponent(InstanceFiles.bluetoothFile + ".tmp-78-0a1b2c3d"),
+        ]
         try Data(repeating: 1, count: 4096).write(to: storage.locations.data)
         try content.write(to: identity)
+        try bluetoothContent.write(to: bluetooth)
 
         try await storage.prepareStart(guest)
         guest.pendingCapacityGiB = guest.effectiveCapacityGiB + 8
@@ -278,11 +290,36 @@ struct StorageTests {
         try storage.bootCompleted()
         try storage.completeRun()
         #expect(try Data(contentsOf: identity) == content)
+        #expect(try Data(contentsOf: bluetooth) == bluetoothContent)
 
-        try Data("half".utf8).write(to: leftover)
+        for leftover in leftovers { try Data("half".utf8).write(to: leftover) }
         try await storage.erase()
-        #expect(!FileManager.default.fileExists(atPath: identity.path))
-        #expect(!FileManager.default.fileExists(atPath: leftover.path))
+        for gone in [identity, bluetooth] + leftovers {
+            #expect(!FileManager.default.fileExists(atPath: gone.path), "\(gone.lastPathComponent)")
+        }
+    }
+
+    /// A link that points nowhere at the name of an identity file is still there, and an
+    /// erase takes it out with the rest: it is the installation's, and the next one must not
+    /// find a name that something else could follow.
+    @Test func eraseAlsoRemovesALinkThatPointsNowhereWhereTheIdentityFilesGo() async throws {
+        let (storage, root) = try makeStorage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await storage.create(Guest.fresh(on: host))
+        let directory = storage.locations.directory
+        let links = [
+            directory.appendingPathComponent(InstanceFiles.bluetoothFile),
+            directory.appendingPathComponent(InstanceFiles.bluetoothFile + ".tmp-5-0a1b2c3d"),
+            directory.appendingPathComponent(InstanceFiles.identityFile + ".tmp-6"),
+        ]
+        for link in links {
+            try FileManager.default.createSymbolicLink(
+                at: link, withDestinationURL: root.appendingPathComponent("not-there"))
+        }
+        try await storage.erase()
+        for link in links {
+            #expect((try? FileManager.default.attributesOfItem(atPath: link.path)) == nil, "\(link.lastPathComponent)")
+        }
     }
 
     @Test func eraseWithNoGuestChangesNothing() async throws {
@@ -473,5 +510,80 @@ struct DiskPathTests {
             releaseDirectory: release
         )
         await #expect(throws: StorageError.unusableDiskPath(release.path)) { try await storage.create(Guest.fresh(on: host)) }
+    }
+}
+
+/// A launch where no size can start (`MemoryPolicy.hasRoom`) shows a memory of
+/// zero for that run alone: the guest it saves does not replace the size the
+/// person had, so that a later launch with room starts from that size, or from
+/// the default where none was ever kept, and not from the least size.
+struct NoRoomMemoryIsNotKeptTests {
+    private let none = MemoryPolicy(
+        processorCount: 6, bound: { _ in 0 }, defaultMemory: { _ in 0 }, safeMemory: { _ in 0 },
+        graphicsMemory: { _, _ in 1000 })
+    private let room = MemoryPolicy(maximumsMiB: [4096, 4096, 4096, 4096, 4096, 4096])
+
+    private func device(_ memory: MemoryPolicy) -> HostDevice {
+        HostDevice(name: "iPad", processorCount: 6, memory: memory, freeStorageBytes: 40_000_000_000)
+    }
+
+    @Test func aLaunchWithNoRoomDoesNotReplaceTheSizeThePersonHad() async throws {
+        let (storage, root) = try makeStorage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await storage.create(Guest(cores: 4, memoryMiB: 3072, capacityGiB: 8))
+        let shown = LaunchOverrides().applied(to: try #require(try storage.load()), on: device(none))
+        #expect(shown.memoryMiB == 0)
+        // The run's end saves the guest it shows.
+        try storage.save(shown)
+        #expect(try #require(try storage.load()).memoryMiB == 3072)
+        // Every other choice is saved as it is.
+        var changed = shown
+        changed.cores = 2
+        try storage.save(changed)
+        let reread = try #require(try storage.load())
+        #expect(reread.cores == 2 && reread.memoryMiB == 3072)
+        let later = LaunchOverrides().applied(to: reread, on: device(room))
+        #expect(later.memoryMiB == 3072)
+    }
+
+    /// A record that cannot be read, or decoded, is not "nothing stored": the
+    /// save of a memory of zero fails with the error and the record stays as it
+    /// is, for the size in it is the person's.
+    @Test func aRecordThatCannotBeReadIsNotReplacedByTheZeroOfALaunchWithNoRoom() async throws {
+        let (storage, root) = try makeStorage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await storage.create(Guest(cores: 4, memoryMiB: 3072, capacityGiB: 8))
+        let file = storage.locations.settings
+        let shown = LaunchOverrides().applied(to: try #require(try storage.load()), on: device(none))
+        #expect(shown.memoryMiB == 0)
+
+        // Denied.
+        let record = try Data(contentsOf: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        #expect(throws: (any Error).self) { try storage.save(shown) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        #expect(try Data(contentsOf: file) == record)
+        #expect(try #require(try storage.load()).memoryMiB == 3072)
+
+        // Not a record.
+        let garbage = Data("{ not a record".utf8)
+        try garbage.write(to: file)
+        #expect(throws: (any Error).self) { try storage.save(shown) }
+        #expect(try Data(contentsOf: file) == garbage)
+
+        // A size to keep needs no reading, and is saved as it is.
+        try storage.save(Guest(cores: 4, memoryMiB: 2048, capacityGiB: 8))
+        #expect(try #require(try storage.load()).memoryMiB == 2048)
+    }
+
+    @Test func aGuestSetUpWithNoRoomTakesTheDefaultOnceThereIsRoom() async throws {
+        let (storage, root) = try makeStorage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await storage.create(Guest.fresh(on: device(none)))
+        let stored = try #require(try storage.load())
+        let later = LaunchOverrides().applied(to: stored, on: device(room))
+        let wanted = room.defaultMemoryMiB(vCPUs: later.cores)
+        #expect(wanted > Limits.minimumMemoryMiB)
+        #expect(later.memoryMiB == wanted)
     }
 }

@@ -16,7 +16,7 @@ struct SendFeedbackTests {
         running: Int? = 2520
     ) -> SendFeedbackInformation {
         SendFeedbackInformation(
-            appVersion: "1.0", build: "9", configuration: "AppStore", deviceModel: "iPhone18,1",
+            appVersion: "1.0", build: "9", configuration: "Release", deviceModel: "iPhone18,1",
             systemVersion: "27.2", language: "en-US", virtualMachine: machine, androidRelease: "r20",
             runningSeconds: running, freeSpaceBytes: 44_700_000_000, thermalState: "nominal")
     }
@@ -48,7 +48,7 @@ struct SendFeedbackTests {
 
     @Test func theBodyIsTheDetailsASeparatorAndTheInformation() {
         let body = SendFeedbackMail.body(details: "  It stops.\nEvery time.  \n", information: information())
-        #expect(body.hasPrefix("It stops.\nEvery time.\n\n--\nApp: Andarium 1.0 (9), AppStore\n"))
+        #expect(body.hasPrefix("It stops.\nEvery time.\n\n--\nApp: Andarium 1.0 (9), Release\n"))
         #expect(body.hasSuffix("Thermal state: nominal\nFrame rate limit when hot: on\n"))
     }
 
@@ -66,8 +66,7 @@ struct SendFeedbackTests {
         }
     }
 
-    /// The same rules as the App Store bundle check's pattern
-    /// (tests/tooling/andarium/test_check_app_store_bundle.py holds the other half).
+    /// One strict shape, whatever the build's address says.
     @Test func anAddressIsOneStrictShape() {
         let longLocal = String(repeating: "a", count: 65) + "@example.com"
         let longLabel = "a@" + String(repeating: "b", count: 64) + ".com"
@@ -91,7 +90,8 @@ struct SendFeedbackTests {
 
     @Test func theInformationBlockNamesTheAppTheDeviceAndTheVirtualMachine() {
         #expect(information().lines == [
-            "App: Andarium 1.0 (9), AppStore",
+            "App: Andarium 1.0 (9), Release",
+            "Installed with: not stated",
             "Device: iPhone18,1",
             "iOS: 27.2",
             "Language: en-US",
@@ -99,9 +99,26 @@ struct SendFeedbackTests {
             "Android: r20",
             "Running: yes, for 42 min",
             "Free space: 41.6 GiB",
+            "Memory capabilities: Increased Memory Limit not applicable, Extended Virtual Addressing not applicable",
             "Thermal state: nominal",
             "Frame rate limit when hot: on",
         ])
+    }
+
+    @Test func theInformationBlockSaysInOneLineWhichCapabilityIsMissing() {
+        var info = information()
+        info.memoryEntitlements = MemoryEntitlements(increasedMemoryLimit: .missing, extendedVirtualAddressing: .present)
+        #expect(
+            info.lines.filter { $0.hasPrefix("Memory capabilities:") }
+                == ["Memory capabilities: Increased Memory Limit missing, Extended Virtual Addressing present"])
+        info.memoryEntitlements = MemoryEntitlements(increasedMemoryLimit: .unknown, extendedVirtualAddressing: .missing)
+        #expect(
+            info.text.contains(
+                "\nMemory capabilities: Increased Memory Limit unknown, Extended Virtual Addressing missing\n"))
+        // After the free space and before the thermal state, on the one line.
+        let lines = info.lines
+        let at = try? #require(lines.firstIndex { $0.hasPrefix("Memory capabilities:") })
+        #expect(at.map { lines[$0 - 1].hasPrefix("Free space:") && lines[$0 + 1].hasPrefix("Thermal state:") } == true)
     }
 
     @Test func theInformationBlockSaysInFixedEnglishWhetherTheFrameRateLimitIsOff() {
@@ -143,11 +160,11 @@ struct SendFeedbackTests {
             #expect(info.deviceText == "unknown")
             #expect(info.lines.contains("Device: unknown"))
         }
-        #expect(info.lines.count == 10 && !info.lines.contains("Device: "))
+        #expect(info.lines.count == 12 && !info.lines.contains("Device: "))
         // The frame rate limit's line closes the block, in both states.
         #expect(info.lines.last == "Frame rate limit when hot: on")
         info.heatLimitOn = false
-        #expect(info.lines.count == 10 && info.lines.last == "Frame rate limit when hot: off")
+        #expect(info.lines.count == 12 && info.lines.last == "Frame rate limit when hot: off")
     }
 
     @Test func aRunningTimeIsInTheLargestUnitThatFits() {
@@ -164,11 +181,11 @@ struct SendFeedbackTests {
         var info = information()
         info.language = "en\nUS"
         info.androidRelease = "r20\r\nextra"
-        #expect(info.lines.count == 10)
+        #expect(info.lines.count == 12)
         #expect(info.lines.allSatisfy { !$0.contains("\n") && !$0.contains("\r") })
         #expect(info.lines.last == "Frame rate limit when hot: on")
         info.heatLimitOn = false
-        #expect(info.lines.count == 10 && info.lines.last == "Frame rate limit when hot: off")
+        #expect(info.lines.count == 12 && info.lines.last == "Frame rate limit when hot: off")
     }
 
     @Test func theBlockHoldsNothingThatSinglesOutTheDeviceOrThePerson() {

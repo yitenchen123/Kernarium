@@ -206,11 +206,12 @@ struct DisplayAreaProbe: View {
             .background {
                 WindowReader {
                     window = $0
-                    model.screenDidChange(nativeScale: $0.nativeScale)
+                    model.screenDidChange(
+                        nativeScale: $0.nativeScale, maximumFramesPerSecond: $0.maximumFramesPerSecond)
                     publish()
                 }
             }
-            .onChange(of: model.sessionPlan?.guest.size) { publish() }
+            .onChange(of: model.statedGuestSize) { publish() }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -221,9 +222,11 @@ struct DisplayAreaProbe: View {
         guard size.width > 0, size.height > 0, let window else { return }
         // A folding display has a layout of its own (`SessionPlan`), which
         // knows the session's safe area whichever screen this is, and where
-        // the device stands the upper half.
-        if let plan = model.sessionPlan {
-            model.displayPointsDidChange(plan.guest.size)
+        // the device stands the upper half; with the display edges helper,
+        // every display that offers the whole screen states that
+        // (`AppModel.statedGuestSize`).
+        if let size = model.statedGuestSize {
+            model.displayPointsDidChange(size)
             return
         }
         model.displayPointsDidChange(
@@ -235,6 +238,8 @@ struct DisplayAreaProbe: View {
 /// What the window says of itself that the display's size depends on.
 struct WindowReading: Equatable {
     var nativeScale = 1.0
+    /// The most frames a second the window's screen shows.
+    var maximumFramesPerSecond = 60
     var topInset: CGFloat = 0
     var bottomInset: CGFloat = 0
     var isPhone = false
@@ -278,6 +283,7 @@ private final class WindowReadingView: UIView {
         guard let window, let scene = window.windowScene else { return }
         let reading = WindowReading(
             nativeScale: Double(scene.screen.nativeScale),
+            maximumFramesPerSecond: scene.screen.maximumFramesPerSecond,
             topInset: window.safeAreaInsets.top, bottomInset: window.safeAreaInsets.bottom,
             isPhone: UIDevice.current.userInterfaceIdiom == .phone)
         guard reading != reported else { return }

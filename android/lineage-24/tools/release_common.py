@@ -7,6 +7,7 @@ __import__("sys").dont_write_bytecode = True
 
 import csv
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -20,9 +21,10 @@ from pathlib import Path, PurePosixPath
 _ARTIFACTS = str(Path(__file__).resolve().parents[3] / "kernel/common/artifacts")
 if _ARTIFACTS not in sys.path:
     sys.path.insert(0, _ARTIFACTS)
-from contract_checks import ContractChecks, parse_config, sha256_path  # noqa: E402
+from contract_checks import ContractChecks, parse_config, parse_json_object, sha256_path  # noqa: E402
 from kernel_artifact import verify_config_policy  # noqa: E402
 
+import magisk_image  # noqa: E402
 import release_inputs  # noqa: E402
 
 _CHECKS = ContractChecks("Android release verifier")
@@ -36,11 +38,17 @@ safe_relative = _CHECKS.safe_relative
 parse_env = _CHECKS.parse_env
 
 # Schema 7 records the object IDs of the release's input paths (outer.input_trees,
-# android/lineage-24/support/release/input-paths.tsv). Releases of schema 6 were
-# published before that and stay valid as history; no release is built as one.
-SCHEMA_VERSION = 7
+# android/lineage-24/support/release/input-paths.tsv). Schema 8 may also carry the
+# Magisk root files of the release (the `root` record and its two files under
+# root/); a release without them is valid. Releases of schema 6 were published
+# before the input trees and stay valid as history, and so do those of schema 7;
+# a release is built as the newest schema.
 LEGACY_SCHEMA_VERSION = 6
-SCHEMA_VERSIONS = (LEGACY_SCHEMA_VERSION, SCHEMA_VERSION)
+INPUT_TREES_SCHEMA = 7
+ROOT_SCHEMA = magisk_image.ROOT_SCHEMA
+SCHEMA_VERSION = ROOT_SCHEMA
+SCHEMA_VERSIONS = (LEGACY_SCHEMA_VERSION, INPUT_TREES_SCHEMA, ROOT_SCHEMA)
+ROOT_KEY = "root"
 PRODUCT_FAMILY = "lineage-24-mainline-6.18-4k"
 DIRECTORY_PREFIX = "lineage24-mainline6.18-4k-"
 # The kernel artifact family of the Android product. Kernarium and CMake key
@@ -155,8 +163,46 @@ ANDROID_KEYS = {
 }
 # Releases published after the ABI list was added carry it; earlier ones do not,
 # and still validate. The host shows it as the architectures the image enables.
-ANDROID_OPTIONAL_KEYS = {"abi_list"}
+# `display_edges` is the version of the display edges protocol the image's helper
+# speaks (ro.kernarium.display_edges); an image without the helper records none,
+# and the host then keeps the safe area.
+# `media_bridge` is the version of the media bridge protocol the image's reader tool
+# speaks (ro.kernarium.media_bridge); an image without the tool records none, and the
+# host then does not offer Android's media on the Lock Screen.
+# The same holds for the boot options: the names of what a start of the image can
+# take beyond the ordinary one, which the publisher derives from the image. The
+# host offers an option only where the release names it.
+ANDROID_OPTIONAL_KEYS = {"abi_list", "display_edges", "media_bridge", "boot_options"}
+DISPLAY_EDGES_VERSIONS = range(1, 10)
+MEDIA_BRIDGE_VERSIONS = range(1, 10)
 ABI_NAME_RE = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+)*")
+# The boot options a release may name, each with the target-files entry that makes
+# the image take it: "safe_mode" is the init file that turns the host's safe-mode
+# argument into Android's own safe mode (overlay/tools/kernarium_safe_mode.rc), and
+# "bluetooth" is the Bluetooth HAL, which init starts when the host passes
+# androidboot.kernarium.bluetooth=1 (overlay/bluetooth). "edges" is code of the
+# framework and has no file of its own: the product marks an image whose overlay
+# manager takes the shape of the screen the host states at boot
+# (androidboot.kernarium.edges) with the system_ext property below.
+BOOT_OPTION_ENTRIES = {
+    "safe_mode": "SYSTEM_EXT/etc/init/kernarium_safe_mode.rc",
+    "bluetooth": "VENDOR/bin/hw/android.hardware.bluetooth-service.andarium",
+}
+BOOT_OPTION_PROPERTIES = {
+    "edges": "ro.kernarium.display_edges_boot",
+}
+BOOT_OPTIONS = tuple(BOOT_OPTION_ENTRIES) + tuple(BOOT_OPTION_PROPERTIES)
+
+
+def boot_options_of(entries, properties=None) -> list[str]:
+    """The boot options a target-files image takes, from the names of its entries and the properties of its
+    system_ext partition: an option is named only where the file that makes the image take it is there, or the
+    property that marks it is 1."""
+    names = set(entries)
+    properties = properties or {}
+    return [option for option, entry in BOOT_OPTION_ENTRIES.items() if entry in names] + [
+        option for option, name in BOOT_OPTION_PROPERTIES.items() if properties.get(name) == "1"
+    ]
 SOURCE_KEYS = {
     "manifest_repository",
     "manifest_revision",
@@ -210,6 +256,7 @@ INVENTORY_KEYS = {"path", "role", "format", "size"}
 # The accepted descriptor's keys in file order, each with whether its value is
 # written as a bare number. A schema 7 descriptor adds the input trees.
 INPUT_TREES_KEY = "LINEAGE24_ACCEPTED_INPUT_TREES"
+ROOT_RECORD_KEY = "LINEAGE24_ACCEPTED_ROOT_RECORD_SHA256"
 ACCEPTANCE_FIELDS = (
     ("LINEAGE24_ACCEPTED_SCHEMA", True),
     ("LINEAGE24_ACCEPTED_RELEASE_ID", False),
@@ -228,25 +275,41 @@ ACCEPTANCE_FIELDS = (
     ("LINEAGE24_ACCEPTED_ABI_FINGERPRINT", False),
 )
 LEGACY_ACCEPTANCE_KEYS = {key for key, _ in ACCEPTANCE_FIELDS}
-ACCEPTANCE_KEYS = LEGACY_ACCEPTANCE_KEYS | {INPUT_TREES_KEY}
+INPUT_TREES_ACCEPTANCE_KEYS = LEGACY_ACCEPTANCE_KEYS | {INPUT_TREES_KEY}
+# A schema 8 descriptor also binds the root record the reviewer saw, or its absence,
+# so a release with root files and one without never share a descriptor.
+ACCEPTANCE_KEYS = INPUT_TREES_ACCEPTANCE_KEYS | {ROOT_RECORD_KEY}
+
+
+def payload_specs(manifest: dict) -> dict[str, tuple[str, str]]:
+    """The inventory role and format of every file a manifest's release holds."""
+    specs = dict(PAYLOAD_SPECS)
+    if ROOT_KEY in manifest:
+        specs.update(magisk_image.root_payload_specs(manifest[ROOT_KEY]))
+    return specs
 
 
 def load_manifest(release_root: Path) -> dict:
     path = release_root / "release-manifest.json"
     if not path.is_file() or path.is_symlink():
         fail("release-manifest.json is missing or unsafe")
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        fail(f"cannot read release manifest: {error}")
-    return validate_manifest(value)
+    # Read once, bounded, and parsed by the repository's duplicate-key policy: the
+    # object returned is the one the installer verifies, renders and hands on, and the
+    # standalone verifier and staging read a manifest by the same rule.
+    data = magisk_image.read_file(path, magisk_image.MAX_MANIFEST, "the release manifest", error)
+    return validate_manifest(parse_json_object(data, "the release manifest", error))
 
 
 def validate_manifest(value: object) -> dict:
-    manifest = require_exact_keys(value, TOP_LEVEL_KEYS, "release manifest")
+    keys = TOP_LEVEL_KEYS | {ROOT_KEY} if isinstance(value, dict) and ROOT_KEY in value else TOP_LEVEL_KEYS
+    manifest = require_exact_keys(value, keys, "release manifest")
     schema_version = manifest["schema_version"]
     if isinstance(schema_version, bool) or schema_version not in SCHEMA_VERSIONS:
         fail("release manifest schema version is unsupported")
+    if ROOT_KEY in manifest:
+        if schema_version < ROOT_SCHEMA:
+            fail(f"a schema {schema_version} release manifest cannot carry a root record")
+        magisk_image.validate_root_record(manifest[ROOT_KEY], error)
     release_id = require_string(manifest["release_id"], "release ID")
     if RELEASE_ID_RE.fullmatch(release_id) is None:
         fail("release ID has an unsafe format")
@@ -260,18 +323,50 @@ def validate_manifest(value: object) -> dict:
     require_string(manifest["published_at_utc"], "publication timestamp")
 
     android = manifest["android"]
-    if isinstance(android, dict) and "abi_list" in android:
-        abi_list = android["abi_list"]
-        if (
-            not isinstance(abi_list, list)
-            or not 1 <= len(abi_list) <= 8
-            or any(
-                not isinstance(abi, str) or ABI_NAME_RE.fullmatch(abi) is None
-                for abi in abi_list
-            )
-            or len(set(abi_list)) != len(abi_list)
-        ):
-            fail("android.abi_list is not a list of distinct ABI names")
+    if isinstance(android, dict):
+        if "abi_list" in android:
+            abi_list = android["abi_list"]
+            if (
+                not isinstance(abi_list, list)
+                or not 1 <= len(abi_list) <= 8
+                or any(
+                    not isinstance(abi, str) or ABI_NAME_RE.fullmatch(abi) is None
+                    for abi in abi_list
+                )
+                or len(set(abi_list)) != len(abi_list)
+            ):
+                fail("android.abi_list is not a list of distinct ABI names")
+        if "display_edges" in android:
+            version = android["display_edges"]
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version not in DISPLAY_EDGES_VERSIONS
+            ):
+                fail("android.display_edges is not an integer from 1 to 9")
+        if "media_bridge" in android:
+            version = android["media_bridge"]
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version not in MEDIA_BRIDGE_VERSIONS
+            ):
+                fail("android.media_bridge is not an integer from 1 to 9")
+        if "boot_options" in android:
+            boot_options = android["boot_options"]
+            if (
+                not isinstance(boot_options, list)
+                or not 1 <= len(boot_options) <= 8
+                or any(
+                    not isinstance(option, str) or option not in BOOT_OPTIONS
+                    for option in boot_options
+                )
+                or len(set(boot_options)) != len(boot_options)
+            ):
+                fail(
+                    "android.boot_options is not a list of distinct known option names "
+                    f"({', '.join(BOOT_OPTIONS)})"
+                )
         android = {
             key: item for key, item in android.items()
             if key not in ANDROID_OPTIONAL_KEYS
@@ -326,13 +421,13 @@ def validate_manifest(value: object) -> dict:
 
     outer = require_exact_keys(
         manifest["outer"],
-        OUTER_KEYS_WITH_INPUTS if schema_version == SCHEMA_VERSION else OUTER_KEYS,
+        OUTER_KEYS_WITH_INPUTS if schema_version >= INPUT_TREES_SCHEMA else OUTER_KEYS,
         "outer",
     )
     require_hex(outer["revision"], 40, "outer revision")
     if outer["dirty"] is not False:
         fail("accepted release records a dirty outer project")
-    if schema_version == SCHEMA_VERSION:
+    if schema_version >= INPUT_TREES_SCHEMA:
         validate_input_trees(outer["input_trees"])
 
     producer = require_exact_keys(manifest["producer"], PRODUCER_KEYS, "producer")
@@ -354,7 +449,8 @@ def validate_manifest(value: object) -> dict:
     inventory = manifest["inventory"]
     if not isinstance(inventory, list):
         fail("release inventory must be an array")
-    expected_paths = set(PAYLOAD_SPECS)
+    specs = payload_specs(manifest)
+    expected_paths = set(specs)
     seen_paths: set[str] = set()
     ordered_paths: list[str] = []
     for index, raw_entry in enumerate(inventory):
@@ -364,9 +460,9 @@ def validate_manifest(value: object) -> dict:
             fail(f"duplicate inventory path: {path}")
         seen_paths.add(path)
         ordered_paths.append(path)
-        if path not in PAYLOAD_SPECS:
+        if path not in specs:
             fail(f"undeclared release payload: {path}")
-        role, file_format = PAYLOAD_SPECS[path]
+        role, file_format = specs[path]
         if entry["role"] != role or entry["format"] != file_format:
             fail(f"inventory role or format differs for {path}")
         require_integer(entry["size"], f"inventory size for {path}", minimum=1)
@@ -539,8 +635,9 @@ def tracked_identity(android_root: Path) -> dict[str, dict]:
 def verify_tracked_identity(manifest: dict, android_root: Path) -> None:
     if manifest["schema_version"] != SCHEMA_VERSION:
         fail(
-            f"a schema {manifest['schema_version']} release records no input "
-            "trees, so it cannot be the tracked tree's own release"
+            f"a schema {manifest['schema_version']} release is not the schema "
+            f"{SCHEMA_VERSION} the tracked tree builds, so it cannot be the tracked "
+            "tree's own release"
         )
     for section, expected in tracked_identity(android_root).items():
         for key, value in expected.items():
@@ -570,8 +667,10 @@ def acceptance_values(manifest: dict) -> dict[str, str]:
         "LINEAGE24_ACCEPTED_ABI_VERSION": str(manifest["kernel"]["abi_version"]),
         "LINEAGE24_ACCEPTED_ABI_FINGERPRINT": manifest["kernel"]["abi_fingerprint"],
     }
-    if manifest["schema_version"] == SCHEMA_VERSION:
+    if manifest["schema_version"] >= INPUT_TREES_SCHEMA:
         values[INPUT_TREES_KEY] = release_inputs.render_trees(manifest["outer"]["input_trees"])
+    if manifest["schema_version"] >= ROOT_SCHEMA:
+        values[ROOT_RECORD_KEY] = magisk_image.root_record_digest(manifest.get(ROOT_KEY))
     return values
 
 
@@ -584,8 +683,9 @@ def render_acceptance(manifest: dict) -> str:
     ]
     for key, numeric in ACCEPTANCE_FIELDS:
         lines.append(f"{key}={values[key]}" if numeric else f"{key}='{values[key]}'")
-    if INPUT_TREES_KEY in values:
-        lines.append(f"{INPUT_TREES_KEY}='{values[INPUT_TREES_KEY]}'")
+    for key in (INPUT_TREES_KEY, ROOT_RECORD_KEY):
+        if key in values:
+            lines.append(f"{key}='{values[key]}'")
     return "\n".join(lines) + "\n"
 
 
@@ -604,7 +704,8 @@ def inventory_map(manifest: dict) -> dict[str, dict]:
 
 
 def verify_inventory(release_root: Path, manifest: dict) -> None:
-    expected_files = set(PAYLOAD_SPECS) | {"release-manifest.json"}
+    specs = payload_specs(manifest)
+    expected_files = set(specs) | {"release-manifest.json"}
     expected_dirs = {"."}
     for relative in expected_files:
         parent = PurePosixPath(relative).parent
@@ -629,6 +730,17 @@ def verify_inventory(release_root: Path, manifest: dict) -> None:
             if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
                 fail(f"unsafe release payload: {path.relative_to(release_root)}")
             actual_files.add(str((relative_root / name).as_posix()))
+    # root/ is all or nothing: its two files are declared by the root record, and
+    # a file of it without the record, or the record without a file, is refused by name.
+    declared_root = {path for path in specs if path.startswith(f"{magisk_image.ROOT_DIRECTORY}/")}
+    present_root = {path for path in actual_files if path.startswith(f"{magisk_image.ROOT_DIRECTORY}/")}
+    if declared_root - present_root:
+        fail(f"release root/ is partial: missing {sorted(declared_root - present_root)}")
+    if present_root - declared_root:
+        fail(
+            "release root/ holds files its manifest's root record does not declare: "
+            f"{sorted(present_root - declared_root)}"
+        )
     if actual_files != expected_files:
         fail(
             "release file set differs from its manifest "
@@ -643,10 +755,12 @@ def verify_inventory(release_root: Path, manifest: dict) -> None:
         )
 
     entries = inventory_map(manifest)
-    for relative in PAYLOAD_SPECS:
+    for relative in specs:
         observed = (release_root / relative).stat().st_size
         if observed != entries[relative]["size"]:
             fail(f"release payload size differs for {relative}")
+    if ROOT_KEY in manifest:
+        magisk_image.check_root_files(release_root, manifest[ROOT_KEY], error)
 
 
 def verify_kernel_config(
@@ -754,11 +868,74 @@ def verify_disk_boot_payloads(
     ])
 
 
+def verify_root(release_root: Path, manifest: dict, *, pin: Path | None) -> None:
+    """The release's root files verify against its own init_boot and the APK.
+
+    A release the tracked tree builds is also the pinned Magisk release (`pin`,
+    metadata/magisk.env): an accepted release, which is history, is not held to
+    a pin that has moved since.
+    """
+    if ROOT_KEY not in manifest:
+        return
+    # The record verified is the manifest's own, as already read and compared with the
+    # descriptor: a manifest the path holds later is not what was accepted.
+    magisk_image.verify_release_root(
+        release_root, error, magisk_image.read_pin(pin, error) if pin is not None else None,
+        manifest,
+    )
+
+
+def root_record(root_dir: Path, disk: Path, layout: Path, pin: Path | None = None) -> dict:
+    """The manifest's root record for a producer's root/ directory.
+
+    `root_dir` holds what assemble-image.sh --magisk-apk wrote. The APK must be
+    the pinned one; the stock digests are those of the disk's own init_boot. The
+    record is the producer's statement: the release verifier checks the files
+    against it.
+    """
+    pinned = magisk_image.read_pin(pin or magisk_image.PIN_PATH, error)
+    apk = root_dir / Path(magisk_image.apk_path(pinned.version)).name
+    patched = root_dir / Path(magisk_image.PATCHED_PATH).name
+    magisk_image.real_directory(root_dir, "the root files directory", error)
+    held = set(os.listdir(root_dir))
+    if held - {apk.name, patched.name}:
+        fail(
+            "the root files directory holds files the root record does not declare: "
+            f"{sorted(held - {apk.name, patched.name})}"
+        )
+    magisk_image.check_apk_is_pin(apk, pinned, error)
+    if patched.name not in held or patched.is_symlink() or not patched.is_file():
+        fail(f"the Magisk-patched init_boot is missing, a link or not a regular file: {patched}")
+    stock = magisk_image.read_partition(
+        disk, magisk_image.read_layout(layout, error), "init_boot", error)
+    return magisk_image.validate_root_record({
+        "magisk": {
+            "name": pinned.name,
+            "version_name": pinned.version,
+            "version_code": pinned.version_code,
+        },
+        "apk": {
+            "path": magisk_image.apk_path(pinned.version),
+            "sha256": pinned.apk_sha256,
+            "size": pinned.apk_size,
+        },
+        "boot_image": {
+            "path": magisk_image.PATCHED_PATH,
+            "sha256": magisk_image.sha256_file(patched),
+            "size": patched.stat().st_size,
+            "stock_init_boot_sha256": magisk_image.sha256_bytes(stock),
+            "stock_init_boot_sha1": hashlib.sha1(stock).hexdigest(),
+        },
+    }, error)
+
+
 def verify_semantics(
     release_root: Path,
     android_root: Path,
+    manifest: dict,
     *,
     enforce_tracked_policy: bool,
+    pin: Path | None = None,
 ) -> None:
     run_checked([
         str(android_root / "build/verify-kernel-elf.py"),
@@ -832,6 +1009,11 @@ def verify_semantics(
         android_root,
         structural=not enforce_tracked_policy,
     )
+    verify_root(
+        release_root,
+        manifest,
+        pin=android_root / "metadata/magisk.env" if enforce_tracked_policy else pin,
+    )
 
     schema = android_root / "support/release/release-manifest.schema.json"
     if not schema.is_file():
@@ -844,6 +1026,7 @@ def verify_release(
     *,
     acceptance_path: Path | None = None,
     semantic: bool = True,
+    pin: Path | None = None,
 ) -> dict:
     if not release_root.is_absolute():
         fail("release source must be an absolute local path")
@@ -867,6 +1050,8 @@ def verify_release(
         verify_semantics(
             release_root,
             android_root,
+            manifest,
             enforce_tracked_policy=acceptance_path is None,
+            pin=pin,
         )
     return manifest

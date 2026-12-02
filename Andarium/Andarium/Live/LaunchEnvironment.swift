@@ -3,12 +3,9 @@
 import AndariumCore
 import Foundation
 
-#if !APP_STORE
-
 /// The names a harness launch gives `LaunchOverrides` settings in the
 /// environment (`Andarium/README.md#automation`). The `KERNARIUM_` names mean
-/// what they mean in Kernarium; the `ANDARIUM_` ones are Andarium's own. An
-/// App Store build compiles this file out, so it reads no launch setting.
+/// what they mean in Kernarium; the `ANDARIUM_` ones are Andarium's own.
 extension LaunchOverrides {
     static func environmentName(_ setting: Setting) -> String {
         switch setting {
@@ -23,23 +20,12 @@ extension LaunchOverrides {
         case .stats: "ANDARIUM_STATS"
         case .instance: "ANDARIUM_GUEST_INSTANCE"
         case .followsOrientation: "ANDARIUM_FOLLOW_ORIENTATION"
+        case .screenArea: "ANDARIUM_SCREEN_AREA"
         }
     }
 
     init(environment: [String: String], processorCount: Int) {
         self.init(processorCount: processorCount) { environment[Self.environmentName($0)] }
-    }
-}
-
-extension JitPreference {
-    /// What a harness launch states about the JIT: "1" asks for the JIT
-    /// engine, "0" for the gadget engine, and anything else is no setting.
-    static func stated(in environment: [String: String]) -> Bool? {
-        switch environment["ANDARIUM_JIT"] {
-        case "1"?: true
-        case "0"?: false
-        default: nil
-        }
     }
 }
 
@@ -78,6 +64,115 @@ nonisolated enum HeatLimitLaunch {
     }
 }
 
+/// The state of Home's "120 Hz" a harness launch states for its run
+/// (`ANDARIUM_HIGH_REFRESH`): "1" asks for the 120 Hz display at the start of
+/// Android, where the screen can show it, and "0" does not, whatever the person
+/// chose; anything else is no setting. The stored choice stays as it is
+/// (`HighRefreshPreference.launch`).
+nonisolated enum HighRefreshLaunch {
+    static let environmentName = "ANDARIUM_HIGH_REFRESH"
+
+    static func stated(in environment: [String: String]) -> Bool? {
+        switch environment[environmentName] {
+        case "1"?: true
+        case "0"?: false
+        default: nil
+        }
+    }
+}
+
+/// Whether a harness launch keeps the translated libraries (AOT) out of its
+/// run (`ANDARIUM_AOT=0`). AOT is always on otherwise, with no switch in the
+/// application: `1`, which the device runners also use to ask a run to prove
+/// the libraries were entered, is what every start does already, and anything
+/// else is no setting. It is how a device run measures an engine with and
+/// without them, since the runner passes only `KERNARIUM_` and `ANDARIUM_`
+/// names. Either value marks the launch as a harness's.
+nonisolated enum TranslatedLibrariesLaunch {
+    static let environmentName = "ANDARIUM_AOT"
+
+    static func stated(in environment: [String: String]) -> Bool? {
+        switch environment[environmentName] {
+        case "1"?: true
+        case "0"?: false
+        default: nil
+        }
+    }
+
+    /// Whether the launch keeps the libraries out of its starts.
+    static func keptOut(in environment: [String: String]) -> Bool {
+        stated(in: environment) == false
+    }
+}
+
+/// A harness launch's choice of the vCPU threads' quality of service while a
+/// sound plays behind the screen (`ANDARIUM_BACKGROUND_QOS`): `user-initiated`
+/// raises them for as long as the throttle is lifted for the sound, and
+/// `default` leaves them as they are, as the application did before the raise.
+/// Anything else is no setting, and the raise stands. It is how a device run
+/// compares the two, since the runner passes only `KERNARIUM_` and
+/// `ANDARIUM_` names; it keeps nothing, and a launch that states only it is
+/// still the person's own.
+nonisolated enum BackgroundQoSLaunch {
+    static let environmentName = "ANDARIUM_BACKGROUND_QOS"
+
+    static func raises(in environment: [String: String]) -> Bool {
+        environment[environmentName] != "default"
+    }
+}
+
+/// How much sound the output holds for Android's media behind the screen, as a
+/// harness launch states it for its run (`ANDARIUM_AUDIO_CUSHION_MS`): a number
+/// of milliseconds, 0 for none, more than `maximumMilliseconds` reads as that
+/// many; anything else, and no setting, is the default. It is how a device run
+/// compares the cushion on and off on one build, since the runner passes only
+/// `KERNARIUM_` and `ANDARIUM_` names, and it keeps nothing. With 0 the output
+/// is what it was without the cushion, and the policy tells it nothing.
+nonisolated enum AudioCushionLaunch {
+    static let environmentName = "ANDARIUM_AUDIO_CUSHION_MS"
+    /// The depth of a launch that states none.
+    static let defaultMilliseconds = 3000
+    /// The runtime's own bound (`KERNARIUM_RUNTIME_AUDIO_CUSHION_MAXIMUM_MS`).
+    static let maximumMilliseconds = 6000
+
+    static func milliseconds(in environment: [String: String]) -> Int {
+        guard let text = environment[environmentName], let value = Int(text), value >= 0 else {
+            return defaultMilliseconds
+        }
+        return min(value, maximumMilliseconds)
+    }
+}
+
+/// Whether a launch turns the two background modes that keep Android running
+/// behind the screen off (`ANDARIUM_BACKGROUND_MODES=off`;
+/// `BackgroundModeAvailability`). Anything else, and no setting, leaves them
+/// offered. Off, the mode in force is Pause, nothing names the others and the
+/// stored choice stays as it is. It is read once, at the launch, and is no
+/// setting that `LaunchOverrides` holds, so a launch that states only it is
+/// still the person's own.
+nonisolated enum BackgroundModesLaunch {
+    static let environmentName = "ANDARIUM_BACKGROUND_MODES"
+
+    static func availability(in environment: [String: String]) -> BackgroundModeAvailability {
+        BackgroundModeAvailability(launchValue: environment[environmentName])
+    }
+}
+
+/// Whether a harness launch offers Bluetooth LE for the guest
+/// (`ANDARIUM_BLUETOOTH_LE=on`; `BluetoothLEAvailability`). Anything else, and
+/// no setting, leaves it off, as in every shipped build: no row names it, no
+/// session is made, iOS is never asked for Bluetooth, and the guest's stored
+/// switch stays as it is. It is read once, at the launch, and is no setting
+/// that `LaunchOverrides` holds, so a launch that states only it is still the
+/// person's own.
+nonisolated enum BluetoothLELaunch {
+    static let environmentName = "ANDARIUM_BLUETOOTH_LE"
+
+    static func availability(in environment: [String: String]) -> BluetoothLEAvailability {
+        BluetoothLEAvailability(launchValue: environment[environmentName])
+    }
+}
+
 /// A harness launch's silent phone (`ANDARIUM_HAPTICS=0`): for that launch the
 /// device plays none of the guest's haptics, as it does while the person's
 /// Haptics switch is off, and the stored switch stays as it is. Anything else
@@ -99,7 +194,7 @@ nonisolated enum HapticsLaunch {
 /// mouse drive the real application with it, because the runtime is out of
 /// reach of a test that runs in another process. The probe's guest registers
 /// each device when it is plugged, as a kernel with the hot-plug topic does;
-/// `unregistered` makes it one that never does, as the accepted kernel is.
+/// `unregistered` makes it one that never does, as a kernel without it is.
 nonisolated enum InputProbeLaunch {
     static let environmentName = "ANDARIUM_INPUT_PROBE"
     static let unregisteredValue = "unregistered"
@@ -152,25 +247,6 @@ nonisolated enum AndroidAppsProbeLaunch {
     }
 }
 
-/// A development launch's text message entrance (`ANDARIUM_TEXT_MESSAGES=1`).
-/// The application offers no text message until an accepted release image
-/// carries the service (`Capabilities.device`); tests and proof images switch
-/// it on with this setting. An App Store build compiles it out.
-nonisolated enum TextMessagesLaunch {
-    static let environmentName = "ANDARIUM_TEXT_MESSAGES"
-
-    static func requested(in environment: [String: String]) -> Bool {
-        environment[environmentName] == "1"
-    }
-
-    /// The device's capabilities for a launch with this environment.
-    static func capabilities(in environment: [String: String]) -> Capabilities {
-        var capabilities = Capabilities.device
-        if requested(in: environment) { capabilities.textMessages = true }
-        return capabilities
-    }
-}
-
 /// The development build's compass check (`ANDARIUM_COMPASS_READOUT=1`): the
 /// application prints the device motion sample the guest's field comes from,
 /// with iOS's own attitude and heading from it (`CompassReadout`).
@@ -182,15 +258,37 @@ nonisolated enum CompassReadoutLaunch {
     }
 }
 
+#if ANDARIUM_BLUETOOTH && DEBUG
+/// A development build's console report of the run's Bluetooth
+/// (`ANDARIUM_BLUETOOTH_REPORT_SECONDS`): the period, in whole seconds from 5
+/// to 600, at which a normal run prints the report the bug report carries
+/// (`BluetoothReportConsole`); anything else is no setting. Only a Debug build
+/// reads it, so a Release build neither names nor prints it. It changes nothing
+/// else, so a launch that states only it is still the person's own.
+nonisolated enum BluetoothReportLaunch {
+    static let environmentName = "ANDARIUM_BLUETOOTH_REPORT_SECONDS"
+    static let seconds = 5...600
+
+    static func stated(in environment: [String: String]) -> Duration? {
+        guard let text = environment[environmentName], let value = Int(text), seconds.contains(value) else {
+            return nil
+        }
+        return .seconds(value)
+    }
+}
+#endif
+
 extension AppEntry {
     /// Whether the launch is the person's own, which announces the release
     /// notes (`announceWhatsNew`). A launch that states any setting, the JIT
-    /// or the thermal state or the heat limit included, or runs under XCTest is a
+    /// or the thermal state or the heat limit or the 120 Hz display included, or runs under XCTest is a
     /// harness's.
     static func isPersonsLaunch(overrides: LaunchOverrides, environment: [String: String]) -> Bool {
-        overrides.isEmpty && JitPreference.stated(in: environment) == nil
+        overrides.isEmpty && JitLaunchPolicy.stated(in: environment) == nil
             && ThermalOverride.stated(in: environment) == nil
             && HeatLimitLaunch.stated(in: environment) == nil
+            && HighRefreshLaunch.stated(in: environment) == nil
+            && TranslatedLibrariesLaunch.stated(in: environment) == nil
             && !InputProbeLaunch.requested(in: environment)
             && !CompassReadoutLaunch.requested(in: environment)
             && environment[OldAppsProbeLaunch.environmentName] == nil
@@ -198,11 +296,36 @@ extension AppEntry {
             && environment["XCTestConfigurationFilePath"] == nil
     }
 
+    /// Whether the launch removes the value earlier versions stored for the
+    /// JIT switch (`RetiredJitSwitch`). Only a person's own launch does, and
+    /// one that says nothing of the engine, the JIT, the debugger that serves
+    /// it or the haptics: a harness launch, the standalone debugger helper's
+    /// included, leaves the value, so that a version run after it finds the
+    /// choice the person made.
+    static func removesRetiredJitSwitch(overrides: LaunchOverrides, environment: [String: String]) -> Bool {
+        let harnessSettings = [
+            JitLaunchPolicy.jitSetting, JitLaunchPolicy.engineSetting, JitDebugger.servesSetting,
+            HapticsLaunch.environmentName,
+        ]
+        return isPersonsLaunch(overrides: overrides, environment: environment)
+            && harnessSettings.allSatisfy { environment[$0] == nil }
+    }
+
+    /// How the closed side keys begin for a launch: what the person kept for
+    /// their own launch, and fully opaque, keeping nothing, for every launch
+    /// `isPersonsLaunch` refuses, so that a captured or measured run never
+    /// catches a fade or stores a change.
+    static func sideKeysLaunch(
+        overrides: LaunchOverrides, environment: [String: String],
+        preference: SideKeysPreference = SideKeysPreference()
+    ) -> SideKeysPreference.Launch {
+        preference.launch(automated: !isPersonsLaunch(overrides: overrides, environment: environment))
+    }
+
     /// The file in an isolated guest instance's directory whose number, in
     /// mebibytes, stands for the device's free space while it exists, so that
     /// a harness launch drives the run's low-space pause without filling the
-    /// disk. Only an isolated instance reads it, and an App Store build
-    /// compiles it out.
+    /// disk. Only an isolated instance reads it.
     static let harnessFreeSpaceFile = "free-space-mib"
 
     static func harnessFreeSpace(
@@ -245,5 +368,3 @@ extension AppEntry {
         }
     }
 }
-
-#endif

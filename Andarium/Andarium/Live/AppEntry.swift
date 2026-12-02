@@ -26,33 +26,27 @@ struct AppEntry {
     var hints: ScreenHints { ScreenHints() }
 
     static func fromArguments() -> AppEntry {
-        #if APP_STORE
-        // An App Store build reads no launch setting.
-        return AppEntry(overrides: LaunchOverrides(), announcesWhatsNew: true)
-        #else
         let info = ProcessInfo.processInfo
-        let overrides = LaunchOverrides(
+        var overrides = LaunchOverrides(
             environment: info.environment,
             processorCount: GuestProcessorLimit.vCPUs(physicalProcessorCount: info.activeProcessorCount)
         )
+        // The Screen area this run starts with, as the preview's `-screenArea` states it; the stored choice stays.
+        if overrides.screenArea == nil {
+            overrides.screenArea = UserDefaults.standard.string(forKey: "screenArea").flatMap { ScreenArea(rawValue: $0) }
+        }
         return AppEntry(
             overrides: overrides,
             announcesWhatsNew: Self.isPersonsLaunch(overrides: overrides, environment: info.environment)
         )
-        #endif
     }
 
     /// The adb key of the guest this launch runs.
     var adbKeyStore: AdbKeyStore {
-        #if APP_STORE
-        return AdbKeyStore()
-        #else
         return AdbKeyStore(instance: overrides.instance)
-        #endif
     }
 
     func configureTips() {
-        #if !APP_STORE
         // The input probe's UI tests tap the side keys and Settings; a tip's
         // popover over them is no part of what they check, but for the one
         // that checks the first tap on the keys with the tip up.
@@ -63,7 +57,6 @@ struct AppEntry {
         } else if InputProbeLaunch.requested(in: environment) {
             Tips.hideAllTipsForTesting()
         }
-        #endif
         try? Tips.configure([.displayFrequency(.immediate)])
     }
 
@@ -82,13 +75,12 @@ struct AppEntry {
         let version = Self.appVersion(bundle)
         let systemFolder = bundle.resourceURL?.appendingPathComponent(SystemFolder.name)
         let host = Self.hostDevice()
-        #if !APP_STORE
         // A UI test of the hardware keyboard and mouse opens the session with
         // no guest behind it.
         if InputProbeLaunch.requested(in: environment) {
-            return Self.makeInputProbeModel(host: host, version: version, environment: environment)
+            return Self.makeInputProbeModel(
+                host: host, version: version, environment: environment, screenArea: launch.screenArea)
         }
-        #endif
 
         var problem: String?
         var system = SystemInfo(
@@ -109,12 +101,10 @@ struct AppEntry {
         }
 
         let locations = GuestLocations(directory: Self.guestDirectory(instance: launch.instance))
-        #if !APP_STORE
         // An isolated test guest keeps its own list of Android's apps, beside its disks.
         if launch.instance != nil {
             AndroidAppsHub.shared.configure(directory: locations.directory.appendingPathComponent("AndroidApps", isDirectory: true))
         }
-        #endif
         let storage = TwoDiskStorage(
             locations: locations,
             release: carried?.identity ?? ReleaseIdentity(
@@ -146,17 +136,19 @@ struct AppEntry {
         }
 
         let model = AppModel(
-            guest: guest, host: host, system: system, capabilities: Self.deviceCapabilities(),
+            guest: guest, host: host, system: system, capabilities: Capabilities.device,
             createRequirementBytes: storage.createRequirementBytes
         )
         // An iPhone's guest follows the device's orientation; a harness launch
-        // may state it for another device (an App Store build states nothing).
+        // may state it for another device.
         model.followsDeviceOrientation = launch.followsDeviceOrientation
             ?? (UIDevice.current.userInterfaceIdiom == .phone)
-        #if !APP_STORE && !targetEnvironment(simulator)
-        // A development build on a device can run the guest on the JIT engine
-        // when a debugger prepares its memory.
-        model.jitAvailable = true
+        #if !targetEnvironment(simulator)
+        // A build on an iPhone or an iPad, Debug or Release, can run the guest
+        // on the JIT engine when a debugger prepares its memory; the iPad app
+        // on a Mac or a Vision Pro cannot, and the Simulator is not here.
+        model.jitAvailable = JitStatus.available(simulator: false, host: model.padAppHost)
+        if model.jitAvailable { model.stikDebug = .live }
         #endif
         // The rulers offer no size the carried system's data disk would refuse.
         model.releaseMaximumGiB = storage.release.maximumGiB
@@ -170,8 +162,15 @@ struct AppEntry {
         model.memoryLimitBytes = MemoryLimit.bytes()
         // The statistics show from the start where the person left them,
         // unless the launch is a harness's, which decides for its run alone
-        // (`StatsPreference.launch`). An App Store build carries no setting.
+        // (`StatsPreference.launch`).
         let stats = StatsPreference().launch(for: launch)
+        // How much of the screen the guest takes is the person's last choice
+        // (and carries over what the earlier switch stored), unless the launch
+        // is a harness's and decides for its run alone
+        // (`ScreenAreaPreference.launch`).
+        let area = ScreenAreaPreference().launch(automated: !Self.isPersonsLaunch(overrides: launch, environment: environment))
+        model.screenArea = launch.screenArea ?? area.area
+        model.screenAreaDecidedByLaunch = !area.keepsChanges
         model.session.showStats = stats.showOnScreen
         model.statsDecidedByLaunch = !stats.keepsChanges
         // "Use the pointer as touch" is the person's last choice, unless the
@@ -179,42 +178,45 @@ struct AppEntry {
         let pointer = PointerPreference().launch(automated: !launch.isEmpty)
         model.pointerAsTouch = pointer.isOn
         model.pointerAsTouchDecidedByLaunch = !pointer.keepsChanges
+        // How far the closed side keys fade is the person's last choice, unless
+        // the launch is a harness's: its keys stay opaque and keep nothing.
+        let keys = Self.sideKeysLaunch(overrides: launch, environment: environment)
+        model.sideKeysIdleOpacity = keys.idleOpacity
+        model.sideKeysIdleOpacityDecidedByLaunch = !keys.keepsChanges
         // Settings' "When hot" is the person's last choice, unless the launch
-        // is a harness's and decides for its run alone (`HeatLimitPreference`);
-        // an App Store build has no launch environment and so keeps the
-        // person's own.
-        #if APP_STORE
-        let heat = HeatLimitPreference().launch(automated: false)
-        #else
+        // is a harness's and decides for its run alone (`HeatLimitPreference`).
         let heat = HeatLimitPreference().launch(
             automated: !launch.isEmpty || ThermalOverride.stated(in: environment) != nil,
             stated: HeatLimitLaunch.stated(in: environment))
-        #endif
         model.heatLimitOn = heat.isOn
         model.heatLimitDecidedByLaunch = !heat.keepsChanges
-        #if !APP_STORE
+        // Home's "120 Hz" is the person's last choice, off at first, unless the
+        // launch is a harness's and decides for its run alone
+        // (`HighRefreshPreference`).
+        let refresh = HighRefreshPreference().launch(
+            automated: !launch.isEmpty || ThermalOverride.stated(in: environment) != nil,
+            stated: HighRefreshLaunch.stated(in: environment))
+        model.highRefreshOn = refresh.isOn
+        model.highRefreshDecidedByLaunch = !refresh.keepsChanges
+        // The translated libraries run wherever the build carries the
+        // translated-code framework (what Acknowledgements reads); only a
+        // harness launch keeps them out of its run (`ANDARIUM_AOT=0`).
+        model.translatedLibrariesAvailable = Acknowledgements.carries(Acknowledgements.aotFramework)
+        model.translatedLibrariesKeptOut = TranslatedLibrariesLaunch.keptOut(in: environment)
         model.printsStatistics = launch.statistics == true
-        // The JIT row follows the person's last choice, unless the launch is a
-        // harness's and decides for its run alone (`JitPreference.launch`).
-        let jit = JitPreference().launch(
-            stated: JitPreference.stated(in: ProcessInfo.processInfo.environment),
-            hasOtherSettings: !launch.isEmpty)
-        model.jitOn = jit.isOn
-        model.jitDecidedByLaunch = !jit.keepsChanges
+        // The JIT turns on by itself when a debugger the person attached
+        // prepares it; a harness launch states its engine
+        // (`JitLaunchPolicy`). The switch earlier versions kept means nothing
+        // now: a person's launch removes what it stored.
+        model.jitPolicy = JitLaunchPolicy.launch(in: environment)
+        if Self.removesRetiredJitSwitch(overrides: launch, environment: environment) { RetiredJitSwitch().remove() }
         // A harness launch can keep the device's haptics silent for its run
         // (`HapticsLaunch`); the person's switch stays as stored.
         model.hapticsSilencedByLaunch = HapticsLaunch.silences(in: environment)
-        #endif
+        model.backgroundModes = BackgroundModesLaunch.availability(in: environment)
+        model.bluetoothLE = BluetoothLELaunch.availability(in: environment)
 
-        #if APP_STORE
-        let markerDirectory = Self.supportDirectory()
-        #else
         let markerDirectory = launch.instance == nil ? Self.supportDirectory() : locations.directory
-        #endif
-        #if APP_REVIEW
-        // Before the previous session's record is read: it tells the prompt how the last run ended.
-        Self.addRatingPrompt(to: model)
-        #endif
         let marker = PauseMarker(url: markerDirectory.appendingPathComponent("pause.json"))
         let closedInBackground = marker.consume()
         if closedInBackground, guest != nil {
@@ -227,16 +229,12 @@ struct AppEntry {
             in: markerDirectory, containers: Self.containerPaths(), endedOutOfForeground: closedInBackground)
         ExitReports.shared.start(keepingIn: markerDirectory)
         if carried != nil {
-            #if APP_STORE
-            let watched = freeSpace
-            #else
             // A harness launch of an isolated instance may state the free space.
             let watched = launch.instance == nil
                 ? freeSpace : Self.harnessFreeSpace(in: locations.directory, fallback: freeSpace)
             if launch.instance != nil {
                 Self.answerSpaceScreenFromHarness(model: model, directory: locations.directory)
             }
-            #endif
             // The colour data's folder: the boot reads it and the planner asks the runtime
             // about it, and the planner's figure is the boot's only while they are one value.
             let calibration = markerDirectory.appendingPathComponent("Camera", isDirectory: true)
@@ -244,8 +242,26 @@ struct AppEntry {
                 model: model, storage: storage, marker: marker, keyStore: adbKeyStore,
                 sessionRecord: sessionRecord,
                 cameraDirectory: calibration,
-                freeSpace: watched)
+                freeSpace: watched, environment: environment)
+            // Root is offered only by a release that holds it; with none the
+            // row is not shown and a start boots the release's own ramdisk.
+            runtime.rootRelease = carried?.root
+            model.rootAvailable = carried?.root != nil
+            // "Start in safe mode" is offered only where the image turns the argument on.
+            model.rootSafeModeAvailable = carried?.root != nil && carried?.bootOptions.safeMode == true
+            runtime.bluetoothOffered = carried?.bootOptions.bluetooth == true
+            // A release that names `edges` takes the screen's shape at boot: the start tells it (`AppModel.edgesToldAtBoot`).
+            model.releaseTakesEdgesAtBoot = carried?.bootOptions.edges == true
+            // The boot that told it and did not reach Android's completion is remembered across a relaunch.
+            model.edgesBootMarker = model.releaseTakesEdgesAtBoot
+                ? PauseMarker(url: markerDirectory.appendingPathComponent("edges-boot.json")) : nil
+            // Home shows the Bluetooth row only in a build that has it, for a release that names it, in a launch that
+            // offers Bluetooth LE (`AppModel.bluetoothOffered`).
+            model.bluetoothReleaseOffers = BluetoothFeature.offered(byRelease: runtime.bluetoothOffered)
             model.driver = runtime
+            // A start with root that the last session's record shows ended
+            // before Android booted was found before there was a driver.
+            model.saveRootStateIfPending()
             model.snapshotDriver = runtime
             model.cameraReservePlanner = { policy in
                 LiveRuntime.cameraReservePlan(for: policy, calibration: calibration)
@@ -259,28 +275,23 @@ struct AppEntry {
             model.microphone?.refresh()
             model.location?.refresh()
             model.camera?.refresh()
-            #if !APP_STORE
-            // A debugger attached at launch (StikDebug) is asked for what the
-            // JIT row says at once: it spins until it is served, and the
-            // system ends it within a minute. A guest the launch is about to
-            // make is the one the memory is prepared for.
+            model.bluetooth?.refresh()
+            // A debugger attached at launch (StikDebug) is asked at once for
+            // what the JIT needs: it spins until it is served, and the system
+            // ends it within a minute. A guest the launch is about to make is
+            // the one the memory is prepared for.
             let offered = Self.launchGuest(launch, on: model)
-            model.prepareJitAtLaunch(
+            model.prepareJitIfAttached(
                 standard: JitShape(memoryMiB: offered.memoryMiB, processorCount: offered.cores),
                 replacingGuest: launch.erase)
-            #endif
         }
         announceWhatsNew(
             on: model, hasGuest: guest != nil, vCPUs: guest?.cores ?? host.processorCount)
+        model.appUpdate = makeAppUpdate(on: model)
         model.alert = problem.map { AppAlert(title: String(localized: "Andarium is incomplete"), message: $0) }
-        #if APP_REVIEW
-        // Last: the ribbon and the alert above are part of what Home shows.
-        model.reviewAsk?.start()
-        #endif
         return model
     }
 
-    #if !APP_STORE
     /// The model of a UI test's launch of the hardware keyboard and mouse
     /// (`InputProbeLaunch`): a guest that exists only in memory and a session
     /// that is open as if its run had booted, so the display takes the keys
@@ -289,7 +300,7 @@ struct AppEntry {
     /// application's own guest or settings.
     @MainActor
     private static func makeInputProbeModel(
-        host: HostDevice, version: String, environment: [String: String]
+        host: HostDevice, version: String, environment: [String: String], screenArea: ScreenArea?
     ) -> AppModel {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("InputProbe", isDirectory: true)
         let locations = GuestLocations(directory: directory)
@@ -305,18 +316,28 @@ struct AppEntry {
         let system = SystemInfo(
             version: "", release: "probe", securityPatch: nil, kernel: "", architecture: "", appVersion: version)
         let model = AppModel(
-            guest: Guest.fresh(on: host), host: host, system: system, capabilities: Self.deviceCapabilities(),
+            guest: Guest.fresh(on: host), host: host, system: system, capabilities: Capabilities.device,
             createRequirementBytes: 0
         )
         // The launch decides the setting for its own run.
+        let area = ScreenAreaPreference().launch(automated: true)
+        model.screenArea = screenArea ?? area.area
+        model.screenAreaDecidedByLaunch = !area.keepsChanges
         model.pointerAsTouch = PointerPreference().launch(automated: true).isOn
         model.pointerAsTouchDecidedByLaunch = true
         let heat = HeatLimitPreference().launch(automated: true, stated: HeatLimitLaunch.stated(in: environment))
         model.heatLimitOn = heat.isOn
         model.heatLimitDecidedByLaunch = true
+        model.highRefreshOn = HighRefreshPreference().launch(
+            automated: true, stated: HighRefreshLaunch.stated(in: environment)).isOn
+        model.highRefreshDecidedByLaunch = true
+        model.sideKeysIdleOpacity = SideKeysPreference().launch(automated: true).idleOpacity
+        model.sideKeysIdleOpacityDecidedByLaunch = true
         // The side keys play their feedback here too: a launch that keeps the
         // phone silent does so on this path as on the ordinary one.
         model.hapticsSilencedByLaunch = HapticsLaunch.silences(in: environment)
+        model.backgroundModes = BackgroundModesLaunch.availability(in: environment)
+        model.bluetoothLE = BluetoothLELaunch.availability(in: environment)
         let probe = InputProbe()
         model.inputProbe = probe
         // A probe that states iOS's thermal state runs the thermal session
@@ -381,7 +402,8 @@ struct AppEntry {
             }
         }
         if let mode = launch.start, model.alert == nil {
-            model.start(mode)
+            // Before the scene's first layout nothing says what shape Android is told at its boot.
+            await model.startAfterSceneReading(mode)
         }
     }
 
@@ -404,19 +426,6 @@ struct AppEntry {
         }
         return model.alert == nil
     }
-    #endif
-
-    /// What the application offers on the device: the runtime's, with text
-    /// messages held back until a release image carries the service. A
-    /// development launch can switch them on (`TextMessagesLaunch`); an App
-    /// Store build has no such launch.
-    private static func deviceCapabilities() -> Capabilities {
-        #if APP_STORE
-        .device
-        #else
-        TextMessagesLaunch.capabilities(in: ProcessInfo.processInfo.environment)
-        #endif
-    }
 
     // MARK: Device
 
@@ -435,18 +444,15 @@ struct AppEntry {
     /// `Library/Guest/`. The disk's path goes to Linux in a kernel argument
     /// that cannot carry a space, so the guest does not live in `Application
     /// Support`; the library directory's name is safe on a device and on a Mac.
-    /// A harness launch's isolated `instance` lives beside it; an App Store
-    /// build has only the one guest.
+    /// A harness launch's isolated `instance` lives beside it.
     static func guestDirectory(instance: String? = nil) -> URL {
         let library = (try? FileManager.default.url(
             for: .libraryDirectory, in: .userDomainMask, appropriateFor: nil, create: true
         )) ?? FileManager.default.temporaryDirectory
-        #if !APP_STORE
         if let instance {
             return library.appendingPathComponent("TestGuests", isDirectory: true)
                 .appendingPathComponent(instance, isDirectory: true)
         }
-        #endif
         return library.appendingPathComponent("Guest", isDirectory: true)
     }
 
@@ -485,6 +491,9 @@ struct AppEntry {
         // A guest has every processor, at most the count the memory budget is
         // measured for; the memory policy has a row for each of those counts.
         let limit = GuestProcessorLimit.vCPUs(physicalProcessorCount: info.activeProcessorCount)
+        // What this installation was signed with is read once, here at launch,
+        // before any run has reserved address space of its own.
+        let entitlements = memoryEntitlements()
         return HostDevice(
             name: name, processorCount: limit,
             memory: memoryPolicy(processorCount: limit),
@@ -492,8 +501,20 @@ struct AppEntry {
             runsGuestGraphics: drawsGuestGraphics(),
             supportsPointer: UIDevice.current.userInterfaceIdiom != .phone,
             idiom: idiom, hasHaptics: DeviceHaptics.isAvailable,
-            hasCompass: MotionSensors().compassAvailable, hasCamera: (camera ?? .system).hasCamera
+            hasCompass: MotionSensors().compassAvailable, hasCamera: (camera ?? .system).hasCamera,
+            memoryEntitlements: entitlements,
+            supportsPictureInPicture: GuestPictureInPicture.isSupported
         )
+    }
+
+    /// What the loader read of the application's signing and the system's
+    /// measurements (`kernarium_runtime_loader_memory_entitlements`): not
+    /// applicable in the Simulator and on a Mac.
+    static func memoryEntitlements() -> MemoryEntitlements {
+        let read = kernarium_runtime_loader_memory_entitlements()
+        return MemoryEntitlements(
+            increasedMemoryLimit: EntitlementStatus(code: read.increased_memory_limit),
+            extendedVirtualAddressing: EntitlementStatus(code: read.extended_virtual_addressing))
     }
 
     /// The guest is drawn with Metal 4 (the A14 and later). The Simulator
@@ -613,6 +634,11 @@ enum SystemFolder {
 
     struct Release {
         var identity: ReleaseIdentity
+        /// What the release holds for root (`RootRelease`), nil for none: the
+        /// manifest's `root` object with both files in `root/`.
+        var root: RootRelease?
+        /// What the manifest says a start can take beyond the ordinary one.
+        var bootOptions = ReleaseBootOptions()
     }
 
     static func release(in folder: URL) throws -> Release {
@@ -631,6 +657,9 @@ enum SystemFolder {
         else { throw Problem.missing("the system disk's size in \(layout)") }
         let actual = UInt64((try? folder.appendingPathComponent(systemDisk).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         guard actual == declared else { throw Problem.sizeDiffers(declared: declared, actual: actual) }
-        return Release(identity: identity)
+        let manifestData = try Data(contentsOf: folder.appendingPathComponent(manifest))
+        return Release(
+            identity: identity, root: RootRelease.carried(in: folder, manifest: manifestData),
+            bootOptions: ReleaseBootOptions(manifest: manifestData))
     }
 }

@@ -8,14 +8,19 @@ import UniformTypeIdentifiers
 /// Settings while the guest runs, opened from the side keys. It slides up over
 /// the guest, which keeps running behind it: install an app from Files and
 /// browse the guest's files (the first sections, where the side keys' tip
-/// points), watch the stats, connect a computer with adb, make a bug report
-/// and, last, turn Android's screen reader (TalkBack) on and off. An operation on the guest dismisses
-/// Settings and shows the full-screen progress, and then how it ended.
+/// points), watch the stats, set how far the closed side keys fade when left
+/// alone, connect a computer with adb, make a bug report,
+/// turn Android's screen reader (TalkBack) on and off and, last, choose what
+/// Android does when they leave (its own Background section). An operation on
+/// the guest dismisses Settings and shows the full-screen progress, and then how
+/// it ended.
 struct SessionSettingsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
-    @State private var copied = false
+    /// The command whose copy button was pressed last, until its feedback ends.
+    @State private var copied: String?
+    @State private var copyReset: Task<Void, Never>?
     @State private var confirmingStop = false
     @State private var filesBarInset: CGFloat = 0
     @State private var filesBarHeight: CGFloat = 0
@@ -37,17 +42,17 @@ struct SessionSettingsSheet: View {
                     if offersInstall { apps }
                     if normalSession, model.capabilities.guestFiles, model.fileBrowser != nil { files }
                     if model.capabilities.statistics { stats(session) }
+                    sideKeys
                     // The thermal session runs in a normal run; Recovery has no HAL.
                     if normalSession { PerformanceSection() }
                     if model.host.supportsPointer { pointer }
-                    #if !APP_STORE
                     if let probe = model.inputProbe { inputProbe(probe) }
-                    #endif
                     if normalSession, model.capabilities.adbOverNetwork || model.capabilities.textMessages {
                         developer(session)
                     }
                     if normalSession, model.capabilities.bugReport { diagnostics }
                     if normalSession, model.capabilities.screenReader { accessibility(session) }
+                    background
                 }
                 .task {
                     guard let target = model.sessionPreset.settingsScroll else { return }
@@ -61,7 +66,7 @@ struct SessionSettingsSheet: View {
                     oldAppsOpen = true
                 }
                 .task {
-                    guard model.sessionPreset.addToHomePage else { return }
+                    guard model.sessionPreset.addToHomePage, model.hostOffersAddToHomeScreen else { return }
                     try? await Task.sleep(for: .milliseconds(400))
                     addToHomeOpen = true
                 }
@@ -137,20 +142,7 @@ struct SessionSettingsSheet: View {
         .presentationDetents([.medium, .large], selection: $detent)
         .presentationBackground(Color(.systemGroupedBackground))
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-        #if APP_STORE
-        .fileImporter(isPresented: $importing, allowedContentTypes: InstallRefusal.pickerTypes) { result in
-            switch result {
-            case .success(let url):
-                // Settings goes; the install, or the refusal of a file that is not
-                // an .apk, .apks, .xapk or .apkm, is on the full-screen overlay.
-                model.installPicked(url)
-                dismiss()
-            case .failure(let error):
-                model.documentPickerFailed(error, title: AppModel.installFailure)
-            }
-        }
-        #else
-        // Every other build takes a copy of the file (`CopyDocumentPicker`).
+        // The picker takes a copy of the file (`CopyDocumentPicker`).
         .documentCopyPicker(isPresented: $importing, types: InstallRefusal.pickerTypes) { result in
             switch result {
             case .success(let picked):
@@ -161,7 +153,6 @@ struct SessionSettingsSheet: View {
                 model.documentPickerFailed(error, title: AppModel.installFailure)
             }
         }
-        #endif
     }
 
     private var fileRoute: Binding<[FolderRoute]> {
@@ -189,6 +180,27 @@ struct SessionSettingsSheet: View {
     private var offersInstall: Bool {
         guard case .running(let mode) = model.phase else { return false }
         return model.capabilities.offersApkInstall(in: mode)
+    }
+
+    // MARK: Background
+
+    /// Home's "When you leave", the same row with the same choices and notes,
+    /// so the choice can change while Android runs: the leave after reads it
+    /// (`AppModel.setBackgroundMode`). A section of its own, under the title
+    /// Home's has, below the others, drawn where Home's is (there is a choice).
+    @ViewBuilder
+    private var background: some View {
+        if normalSession, let guest = model.guest, model.backgroundOffer.isChoice {
+            let inForce = model.backgroundOffer.effective(guest.background)
+            Section {
+                BackgroundModeRow(inForce: inForce, padded: false, identifier: "settings-background-menu")
+            } header: {
+                Text(BackgroundWords.sectionTitle)
+            } footer: {
+                Text(BackgroundWords.note(inForce))
+            }
+            .id("background")
+        }
     }
 
     // MARK: Accessibility
@@ -250,7 +262,7 @@ struct SessionSettingsSheet: View {
         } header: {
             Text(ScreenReaderWords.section)
         } footer: {
-            Text(unavailable ? ScreenReaderWords.footerUnavailable : ScreenReaderWords.footer(session.keysEdge))
+            Text(unavailable ? ScreenReaderWords.footerUnavailable : ScreenReaderWords.footer)
         }
         .id("accessibility")
     }
@@ -354,13 +366,19 @@ struct SessionSettingsSheet: View {
             .disabled(!session.adb && !model.adbOverNetworkAvailable)
             if session.adb {
                 if let address = session.adbAddress {
-                    connectCommand("adb connect \(address):\(AdbNetworkBridge.defaultPort)")
+                    connectCommand(
+                        "adb connect \(address):\(AdbNetworkBridge.defaultPort)",
+                        heading: "On a computer on the same network, run:")
                 } else {
-                    Text(AdbNetworkMessages.noAddress)
+                    Text("Only apps on this device can connect until this device joins Wi-Fi.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 4)
                 }
+                // The listener is open to the device's own apps with or without Wi-Fi.
+                connectCommand(
+                    "adb connect 127.0.0.1:\(AdbNetworkBridge.defaultPort)",
+                    heading: "In an app on this device, run:")
             }
         } header: {
             Text("Developer")
@@ -368,11 +386,11 @@ struct SessionSettingsSheet: View {
             if let problem = session.adbProblem {
                 Text(problem).foregroundStyle(.red)
             } else if session.adb {
-                Text("The virtual machine asks to allow the computer the first time it connects. ADB turns off when the virtual machine stops or USB debugging is turned off.")
+                Text("Android asks before a new computer or app connects. This turns off when Android stops or USB debugging goes off.")
             } else if !model.adbOverNetworkAvailable {
-                Text("Turn on USB debugging in the virtual machine\u{2019}s Developer options to use ADB over network.")
+                Text("Turn on USB debugging in Android\u{2019}s Developer options first.")
             } else {
-                Text("Lets a computer on the same network connect to the virtual machine with adb.")
+                Text("Lets a computer on your network, or an app on this device, connect with adb.")
             }
         }
         .id("developer")
@@ -397,10 +415,11 @@ struct SessionSettingsSheet: View {
         .accessibilityIdentifier("settings-text-message")
     }
 
-    /// The command to type on the computer, with a button that copies it.
-    private func connectCommand(_ command: String) -> some View {
+    /// The command to type, under the line that says where, with a button that
+    /// copies it.
+    private func connectCommand(_ command: String, heading: LocalizedStringKey) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("On a computer on the same network, run:")
+            Text(heading)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
@@ -412,19 +431,24 @@ struct SessionSettingsSheet: View {
                 Spacer(minLength: 0)
                 Button {
                     UIPasteboard.general.string = command
-                    withAnimation(.snappy) { copied = true }
-                    Task {
+                    withAnimation(.snappy) { copied = command }
+                    // The feedback of an earlier press does not end this one's.
+                    copyReset?.cancel()
+                    copyReset = Task {
                         try? await Task.sleep(for: .seconds(1.6))
-                        withAnimation(.snappy) { copied = false }
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.snappy) { copied = nil }
                     }
                 } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    Image(systemName: copied == command ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 15, weight: .semibold))
                         .contentTransition(.symbolEffect(.replace))
                         .frame(width: 36, height: 36)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(copied ? "Copied" : "Copy command")
+                .accessibilityLabel(copied == command ? "Copied" : "Copy command")
+                // Two rows have this button: the command tells them apart.
+                .accessibilityValue(command)
             }
             .padding(.leading, 14)
             .padding(.trailing, 4)
@@ -447,7 +471,6 @@ struct SessionSettingsSheet: View {
         }
     }
 
-    #if !APP_STORE
     /// The text field a UI test types into while Settings is open.
     private func inputProbe(_ probe: InputProbe) -> some View {
         @Bindable var probe = probe
@@ -458,7 +481,44 @@ struct SessionSettingsSheet: View {
                 .accessibilityIdentifier("inputProbeField")
         }
     }
-    #endif
+
+    // MARK: Side keys
+
+    /// How far the closed side keys fade once left alone, from 20 to 100
+    /// percent (`SideKeysOverlay`).
+    private var sideKeys: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                // The slider is the row's one stop: it carries the title and the
+                // value, so the line above it is for the eye alone. Each text is
+                // hidden as well as the line: hiding the line alone left its title
+                // a stop of its own once Settings was hosted a second time.
+                LabeledContent {
+                    value(Self.percent(model.sideKeysIdleOpacity))
+                        .accessibilityHidden(true)
+                } label: {
+                    rowLabel("Side keys opacity when idle", symbol: "capsule.portrait")
+                        .accessibilityHidden(true)
+                }
+                .accessibilityHidden(true)
+                Slider(
+                    value: Binding(
+                        get: { model.sideKeysIdleOpacity },
+                        set: { model.sideKeysIdleOpacity = SideKeysPreference.clampedIdleOpacity($0) }),
+                    in: SideKeysPreference.minimumIdleOpacity...1,
+                    step: SideKeysPreference.idleOpacityStep
+                )
+                .accessibilityLabel("Side keys opacity when idle")
+                .accessibilityValue(Self.percent(model.sideKeysIdleOpacity))
+                .accessibilityIdentifier("sideKeysIdleOpacity")
+            }
+        }
+        .id("sideKeys")
+    }
+
+    private static func percent(_ opacity: Double) -> String {
+        opacity.formatted(.percent.precision(.fractionLength(0)))
+    }
 
     // MARK: Stats
 

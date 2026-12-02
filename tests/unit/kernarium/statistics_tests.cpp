@@ -12,9 +12,21 @@
 
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string_view>
+
+/* The statistics structure is append-only: a field that an earlier runtime API
+ * had keeps its offset, and what a later API adds comes after the last one
+ * (the 120 Hz rate, API 44, is at the end). */
+static_assert(offsetof(kernarium_runtime_statistics, timestamp_ns) == 16U);
+static_assert(offsetof(kernarium_runtime_statistics, processor_time_ns) == 24U);
+static_assert(offsetof(kernarium_runtime_statistics, presented_frames) == 32U);
+static_assert(offsetof(kernarium_runtime_statistics, offered_frames) == 40U);
+static_assert(offsetof(kernarium_runtime_statistics, gpu_memory_used_bytes) == 80U);
+static_assert(offsetof(kernarium_runtime_statistics, display_refresh_hz) == 88U);
+static_assert(sizeof(kernarium_runtime_statistics) == 96U);
 
 namespace {
 
@@ -23,6 +35,8 @@ using kernarium::statistics::GraphicsFigures;
 using kernarium::statistics::GraphicsHolderFigures;
 using kernarium::statistics::graphicsReading;
 using kernarium::statistics::GpuMemoryFigures;
+using kernarium::statistics::GpuWaiterFigures;
+using kernarium::statistics::gpuWaitersReading;
 using kernarium::statistics::displayActive;
 using kernarium::statistics::guestMemoryResult;
 using kernarium::statistics::memoryRefusal;
@@ -45,7 +59,9 @@ void aReadingCarriesEveryFigureOfItsSources()
 {
     const auto statistics = reading(
         guestFigures(),
-        DisplayFigures {.presentedFrames = 900U, .offeredFrames = 880U},
+        DisplayFigures {
+            .presentedFrames = 900U, .offeredFrames = 880U,
+            .refreshRate = 120U},
         true,
         2U,
         987654321ULL,
@@ -60,6 +76,8 @@ void aReadingCarriesEveryFigureOfItsSources()
     require(statistics.processor_time_ns == 123456789012ULL);
     require(statistics.presented_frames == 900U);
     require(statistics.offered_frames == 880U);
+    require(statistics.display_refresh_hz == 120U,
+        "the display's granted rate is the application's to read");
     require(statistics.memory_bytes == 2147483648ULL);
     require(statistics.memory_held_bytes == 1610612736ULL);
     require(statistics.gpu_memory_refusals == 7U);
@@ -76,6 +94,7 @@ void noDisplayReadsAsNoFramesAndAnUnknownScreen()
     require(statistics.display_active == -1);
     require(statistics.presented_frames == 0U &&
         statistics.offered_frames == 0U);
+    require(statistics.display_refresh_hz == 0U, "no display has no rate");
     require(statistics.processor_time_ns == 123456789012ULL &&
         statistics.processor_count == 4U);
     require(statistics.gpu_memory_refusals == 0U,
@@ -135,6 +154,40 @@ void noHoldersAndTooManyHoldersFitTheTable()
     const auto full = graphicsReading({.holders = many});
     require(full.holder_count == KERNARIUM_RUNTIME_GRAPHICS_HOLDERS &&
             full.holders[7].pid == 8U,
+        "the entries past the table's room were not dropped");
+}
+
+/* The processes that wait on the held GPU are handed up with a command name
+ * cut to the room it has, one with no pid is dropped, and no more than the
+ * table holds are carried, in the order they were given. */
+void theWaitersReadingBoundsTheNamesAndTheCount()
+{
+    const std::array<GpuWaiterFigures, 3> waiters {{
+        {.pid = 2400U, .command = "ileged_process0"},
+        {.pid = 0U, .command = "no-process"},
+        {.pid = 2500U, .command = "a-command-name-the-guest-made-very-long"},
+    }};
+    const auto reading = gpuWaitersReading(true, waiters);
+    require(reading.struct_size == sizeof(reading) && reading.held == 1U);
+    require(reading.count == 2U, "a waiter with no pid was carried");
+    require(reading.waiters[0].pid == 2400U &&
+            std::string_view {reading.waiters[0].command} == "ileged_process0");
+    require(reading.waiters[1].pid == 2500U &&
+            std::string_view {reading.waiters[1].command} == "a-command-name-",
+        "a long command name was not cut to the room the entry has");
+    require(reading.waiters[2].pid == 0U && reading.waiters[2].command[0] == '\0',
+        "an unused entry was not empty");
+
+    const auto open = gpuWaitersReading(false, {});
+    require(open.held == 0U && open.count == 0U);
+
+    std::array<GpuWaiterFigures, 40> many {};
+    for (std::uint32_t index = 0; index < many.size(); ++index)
+        many[index] = {.pid = index + 1U, .command = "x"};
+    const auto full = gpuWaitersReading(true, many);
+    require(full.count == KERNARIUM_RUNTIME_GPU_WAITERS &&
+            full.waiters[KERNARIUM_RUNTIME_GPU_WAITERS - 1U].pid ==
+                KERNARIUM_RUNTIME_GPU_WAITERS,
         "the entries past the table's room were not dropped");
 }
 
@@ -212,6 +265,8 @@ int main()
             aGraphicsReadingCarriesTheServicesFigures},
         {"no-holders-and-too-many-holders-fit-the-table",
             noHoldersAndTooManyHoldersFitTheTable},
+        {"the-waiters-reading-bounds-the-names-and-the-count",
+            theWaitersReadingBoundsTheNamesAndTheCount},
         {"the-screen-reads-as-one-zero-or-unknown",
             theScreenReadsAsOneZeroOrUnknown},
         {"the-emulators-answers-become-the-runtimes",

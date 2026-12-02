@@ -9,12 +9,6 @@
 
 #include "../../Kernarium/Runtime/KernariumRuntime.h"
 
-/* UML_APP_STORE_APPLICATION is defined by the App Store configuration of the
- * application that compiles this loader (Andarium/README.md#configurations).
- * That configuration leaves out the loader's debugging and automation
- * entries: the display mirror, console input and the automation lookups. The
- * App Store runtime answers the first two with -ENOTSUP in any case. */
-
 NS_ASSUME_NONNULL_BEGIN
 
 typedef void (^KernariumConsoleOutputHandler)(NSData* data);
@@ -36,6 +30,10 @@ typedef void (^KernariumCameraStateHandler)(int state);
  * (a KERNARIUM_RUNTIME_MEMORY_RESPONSE_ value), delivered on the main queue in
  * the order the levels arrived. */
 typedef void (^KernariumMemoryPressureHandler)(int level, int response);
+/* What the guest's sound did (a KERNARIUM_RUNTIME_AUDIO_EVENT_ value) and its
+ * figure (0 unless the event says otherwise), delivered on the main queue in
+ * the order the events happened. */
+typedef void (^KernariumAudioActivityHandler)(int event, int detail);
 /* The guest's keyboard lights, an application's pointer capture or the guest's
  * registration of its keyboard or pointer changed (a
  * KERNARIUM_RUNTIME_INPUT_STATUS_ value, and whether it is on), delivered on
@@ -78,6 +76,16 @@ void kernarium_runtime_loader_resume(void);
  * kernarium_runtime_set_gpu_hold_function. Returns the runtime's answer, or -1
  * when no runtime is loaded. */
 int kernarium_runtime_loader_set_gpu_hold(int held);
+/* Holds the guest's GPU requests once they have been quiet for `quiet_ms`, or
+ * `limit_ms` after the call, whichever comes first; see
+ * kernarium_runtime_hold_gpu_when_idle_function. `report` (nullable) says which
+ * and how long the call waited. Returns the runtime's answer, or -1 when no
+ * runtime is loaded (the report then says no guest runs); a report too small is
+ * refused with -EINVAL, loaded or not. */
+int kernarium_runtime_loader_hold_gpu_when_idle(
+    uint32_t quiet_ms,
+    uint32_t limit_ms,
+    kernarium_runtime_gpu_idle_hold* _Nullable report);
 /* Whether the guest's display is on; see
  * kernarium_runtime_guest_display_active_function. Returns the runtime's
  * answer, or -1 when no runtime is loaded. */
@@ -92,6 +100,12 @@ int kernarium_runtime_loader_read_statistics(
  * answer, or -ENODEV when no runtime is loaded. */
 int kernarium_runtime_loader_read_graphics_memory(
     kernarium_runtime_graphics_memory* memory);
+/* The guest processes that wait on the held GPU; see
+ * kernarium_runtime_read_gpu_waiters_function (runtime API 56). Returns the
+ * runtime's answer, or -ENODEV when no runtime is loaded. It may wait for a
+ * hold that is being taken: not on the main thread. */
+int kernarium_runtime_loader_read_gpu_waiters(
+    kernarium_runtime_gpu_waiters* waiters);
 /* The guest kernel's own memory figures; see
  * kernarium_runtime_read_guest_memory_function. Returns the runtime's answer,
  * or -ENODEV when no runtime is loaded. Call it away from the main thread: it
@@ -102,7 +116,11 @@ int kernarium_runtime_loader_read_guest_memory(
  * background policy; see kernarium_runtime_set_background_throttle_function.
  * Returns the number of threads changed, or -1 when no runtime is loaded. */
 int kernarium_runtime_loader_set_background_throttle(int enabled);
-#ifndef UML_APP_STORE_APPLICATION
+/* Raises the guest's vCPU threads to the user-initiated quality of service
+ * (nonzero) or gives them back what they had (zero); see
+ * kernarium_runtime_set_background_qos_function. Returns the number of threads
+ * raised (or of raises ended), or -1 when no runtime is loaded. */
+int kernarium_runtime_loader_set_background_qos(int raised);
 /* Mirrors the guest's display to `sink`, or stops the mirror for a null sink;
  * see kernarium_runtime_set_frame_sink_function. Returns the runtime's answer,
  * or -1 when no runtime is loaded. */
@@ -111,7 +129,6 @@ int kernarium_runtime_loader_set_frame_sink(
     void* _Nullable context,
     uint32_t maximum_width,
     uint32_t frames_per_second);
-#endif
 /* Turns periodic guest page-cache trimming on (nonzero) only while the guest
  * is kept running in the background, and off again on return to the
  * foreground. Returns 0 once the guest has applied it, a negative value
@@ -150,13 +167,54 @@ kernarium_launch_memory_set kernarium_runtime_loader_maximum_memory_set(void);
 /* The most guest RAM, in MiB, this host admits whatever the budget says (C of
  * runtime/guest_memory_budget.hpp): the RAM the runtime's native kernel window
  * holds for this process, 9152 on an iOS device or the Simulator and 1 TiB in
- * a macOS window, and no more than the host's own RAM, on the 64 MiB steps. The
- * settings' ruler ends here at most. */
+ * a macOS window, and no more than the host's own RAM, on the 64 MiB steps; in
+ * an application signed without Extended Virtual Addressing, no more than the
+ * address space the system leaves it holds a window of. Zero where that holds
+ * none of even the smallest guest: nothing is admitted. The settings' ruler
+ * ends here at most. */
 uint32_t kernarium_runtime_loader_guest_memory_ceiling_mib(void);
-/* 1 when a run starts a guest of `memory_mib` MiB on this host, 0 when the
- * runtime refuses that size: the runtime's own test, the sizes from the
- * range's minimum through the ceiling above in its steps. Every size the
- * settings offer is one. */
+/* What the process's signing and the system's measurements say of the two
+ * capabilities that give an iOS application the memory for a virtual machine,
+ * Increased Memory Limit and Extended Virtual Addressing
+ * (darwin/platform/apple/os_process_entitlements.hpp). Increased Memory Limit
+ * also gives the process the large address space on a device where it takes
+ * effect; Extended Virtual Addressing is optional, its status `missing` only
+ * where the process's limited address space holds no guest at all and
+ * `not applicable` where it holds one. The status fields are a
+ * KERNARIUM_ENTITLEMENT_STATUS_ value, the key fields a KERNARIUM_ENTITLEMENT_KEY_
+ * value; the figures are the readings the status was decided from, in bytes. */
+#define KERNARIUM_ENTITLEMENT_STATUS_NOT_APPLICABLE 0
+#define KERNARIUM_ENTITLEMENT_STATUS_PRESENT 1
+#define KERNARIUM_ENTITLEMENT_STATUS_MISSING 2
+#define KERNARIUM_ENTITLEMENT_STATUS_UNKNOWN 3
+#define KERNARIUM_ENTITLEMENT_KEY_UNREADABLE 0
+#define KERNARIUM_ENTITLEMENT_KEY_ABSENT 1
+#define KERNARIUM_ENTITLEMENT_KEY_PRESENT 2
+typedef struct kernarium_memory_entitlements {
+    uint8_t increased_memory_limit;
+    uint8_t extended_virtual_addressing;
+    uint8_t increased_memory_limit_key;
+    uint8_t extended_virtual_addressing_key;
+    /* Nonzero when `largest_free_address_bytes` was measured. */
+    uint8_t largest_free_address_known;
+    uint64_t physical_memory_bytes;
+    uint64_t memory_limit_bytes;
+    uint64_t max_address_bytes;
+    uint64_t largest_free_address_bytes;
+} kernarium_memory_entitlements;
+
+/* Reads this process's two capabilities once, at the first call, before any
+ * run has reserved a window of its own, and answers the same reading for the
+ * life of the process. Only an iOS application on a device is read: the
+ * Simulator, a macOS process and an iOS application on a Mac answer not
+ * applicable at once. A device's reading is logged to stderr as one line. */
+kernarium_memory_entitlements kernarium_runtime_loader_memory_entitlements(void);
+/* 1 when a run starts a guest of `memory_mib` MiB on this host, 0 when it is
+ * refused: the sizes from the range's minimum through the ceiling above in
+ * its steps, none where the ceiling is zero. Every size the settings offer is
+ * one. The runtime's own test is the same without the address space of an
+ * application the system limits, whose reservation of the window is the check
+ * there. */
 uint32_t kernarium_runtime_loader_guest_memory_admitted(uint32_t memory_mib);
 /* The shape of that test, for the applications' own restatements of it to be
  * checked against: the least size, the step and the top of any host's range
@@ -273,7 +331,6 @@ uint32_t kernarium_runtime_loader_plan_camera_reserve_mib(
  * it too, for the same reason. */
 uint32_t kernarium_runtime_loader_application_vcpu_limit(
     uint32_t physical_processor_count);
-#ifndef UML_APP_STORE_APPLICATION
 /* Prepares the JIT for a guest of `guest_memory_mib` and `guest_processor_count`
  * vCPUs when `enable` is nonzero, or tells an attached debugger to detach when
  * it is zero; see kernarium_runtime_prepare_jit_function. Returns the runtime's
@@ -284,10 +341,17 @@ int kernarium_runtime_loader_prepare_jit(
     int enable,
     uint32_t guest_memory_mib,
     uint32_t guest_processor_count);
+/* Whether a start of a guest of `guest_memory_mib` and `guest_processor_count`
+ * vCPUs finds the JIT's executable memory prepared, as
+ * kernarium_runtime_jit_matches_prepared_function says: 1 for yes. It is 0
+ * when no runtime is loaded, and it neither loads one nor blocks, so the
+ * application may ask it from the main thread wherever it shows the answer. */
+int kernarium_runtime_loader_jit_matches_prepared(
+    uint32_t guest_memory_mib,
+    uint32_t guest_processor_count);
 /* Whether a debugger is attached to this process, which the application knows
  * before any runtime is loaded. */
 int kernarium_runtime_loader_debugger_attached(void);
-#endif
 /* Turns the guest's microphone on (nonzero) or off (zero), as
  * kernarium_runtime_set_microphone_function does, and returns the resulting
  * KERNARIUM_RUNTIME_MICROPHONE_ value, or -1 when no runtime is loaded. It
@@ -371,20 +435,71 @@ int kernarium_runtime_loader_set_camera_rotation(uint32_t degrees);
  * reach the handler they were queued for. */
 void kernarium_runtime_loader_set_memory_pressure_handler(
     KernariumMemoryPressureHandler _Nullable handler);
-#ifndef UML_APP_STORE_APPLICATION
-/* Whether the selected runtime is an automation build and the launch asked it,
- * through the environment, to start the background job with the guest. Always
- * zero for a release runtime, which cannot be asked, and when none is loaded. */
-int kernarium_runtime_loader_automation_job_at_start(void);
-/* The milliseconds after the application enters the background at which an
- * automation launch asked for the guest's GPU to be held, or zero for the
- * edge itself. Always zero for a release runtime, which cannot be asked, and
- * when none is loaded. */
-int kernarium_runtime_loader_automation_hold_delay_ms(void);
+/* Receives what the guest's sound did (see
+ * kernarium_runtime_set_audio_activity_callback_function), or none for a nil
+ * handler. It may be set before a runtime is selected, and setting it never
+ * calls the runtime: the loader registers its forwarder once, when it selects
+ * the runtime. Each event reaches the handler set when the main queue delivers
+ * it, so a handler hears events that happened before it was set and that were
+ * still waiting. At most 32 events wait. When the main queue is busy and more
+ * arrive, the oldest waiting events are dropped and the runtime's sound thread
+ * is never held up, so the handler hears the events in order with a gap at the
+ * front of a burst, and the last event it hears is always the latest one that
+ * happened: what it knows of the sound ends on the current state. A handler
+ * may set another handler from inside its call. */
+void kernarium_runtime_loader_set_audio_activity_handler(
+    KernariumAudioActivityHandler _Nullable handler);
+/* Reads the guest's sound as the output last published it (see
+ * kernarium_runtime_get_audio_activity_function): the stream (STARTED,
+ * STOPPED or RELEASED) and the silence (SILENT or SOUND) as one state. A
+ * handler asks it when it is set to learn the state before the events that
+ * follow, and the state it returns can be newer than the event a handler is
+ * called for. Returns 0, or a negated errno: -ENODEV when no runtime is
+ * loaded, -EINVAL for a null pointer. */
+int kernarium_runtime_loader_audio_activity(
+    int* _Nullable stream,
+    int* _Nullable silence);
+/* Sets how the guest's sound behaves while the application is not in front (a
+ * KERNARIUM_RUNTIME_AUDIO_BACKGROUND_ value; see
+ * kernarium_runtime_set_audio_background_function). Returns 0, or a negated
+ * errno: -ENODEV when no runtime is loaded, -EINVAL for a value the runtime
+ * refuses. The runtime keeps the mode for a guest that starts later, but a
+ * call made before a runtime is selected is not kept: the caller repeats it
+ * after the selection. */
+int kernarium_runtime_loader_set_audio_background(int mode);
+/* Says whether the media session the application keeps is paused (nonzero) or
+ * not (zero), so that the output rests its engine while the guest gives it
+ * only silence (runtime API 55; see
+ * kernarium_runtime_set_audio_media_paused_function). Returns 0, or -ENODEV
+ * when no runtime is loaded. The runtime keeps it for a guest that starts
+ * later, but a call made before a runtime is selected is not kept: the caller
+ * repeats it after the selection. */
+int kernarium_runtime_loader_set_audio_media_paused(int paused);
+/* Sets how much sound the output may hold for the guest's media behind the
+ * screen, in milliseconds, 0 for none (runtime API 57; see
+ * kernarium_runtime_set_audio_cushion_function). Returns 0, or a negated
+ * errno: -ENODEV when no runtime is loaded, -EINVAL for a value the runtime
+ * refuses. The runtime keeps it for a guest that starts later, but a call made
+ * before a runtime is selected is not kept: the caller repeats it after the
+ * selection. */
+int kernarium_runtime_loader_set_audio_cushion(uint32_t milliseconds);
+/* Tells the output what became of the media its cushion holds (a
+ * KERNARIUM_RUNTIME_AUDIO_CUSHION_ value; see
+ * kernarium_runtime_audio_cushion_command_function). Returns 0, or a negated
+ * errno: -ENODEV when no runtime is loaded, -EINVAL for a value the runtime
+ * refuses. */
+int kernarium_runtime_loader_audio_cushion_command(int command);
+/* Sets the value that every later boot of the run carries as the guest's
+ * display edges argument (runtime API 53; see
+ * kernarium_runtime_set_android_display_edges_function for the grammar); null or
+ * an empty string says none. Returns 0, or a negated errno: -ENODEV when no
+ * runtime is loaded, -EINVAL for a value the runtime refuses and drops. The
+ * run's first boot carries its boot request's value, and a call made before a
+ * run starts is replaced by that run's request. */
+int kernarium_runtime_loader_set_android_display_edges(const char* _Nullable value);
 int kernarium_runtime_loader_send_console_input(
     const void* buffer,
     size_t length);
-#endif
 /* Opens a stream to the guest's vsock port; see
  * kernarium_runtime_connect_vsock_function. Returns a connected descriptor
  * the caller owns, or a negated errno: -ENODEV when no runtime is loaded or no

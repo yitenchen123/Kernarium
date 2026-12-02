@@ -3,6 +3,8 @@
 
 #include "console_boot_signal.hpp"
 #include "fixed_text.hpp"
+#include "guest_memory_budget.hpp"
+#include "platform/apple/os_process_entitlements.hpp"
 #include "platform/host_wait.hpp"
 
 #include <algorithm>
@@ -24,8 +26,16 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <TargetConditionals.h>
+
 namespace uml::runtime {
 namespace {
+
+/* The memory slot's line about the process's signing
+ * (capture_process_entitlements): written once, then only read. */
+constexpr std::size_t entitlements_line_capacity = 384;
+char entitlements_line[entitlements_line_capacity];
+std::atomic<std::size_t> entitlements_line_size{0};
 
 /* The kernel output a record keeps: enough for a panic's message, its stack
  * and the lines before it. */
@@ -56,6 +66,8 @@ ConsoleBootSignal boot_signal;
  * guest restarted before the session that begins. */
 std::atomic<bool> boot_reported{false};
 std::atomic<std::uint32_t> boot_restarts{0};
+/* The ramdisk the boot that begins uses (set_session_boot_ramdisk). */
+std::atomic<BootRamdisk> boot_ramdisk{BootRamdisk::unreported};
 std::atomic<int> console_descriptors[console_slots] = {-1, -1, -1, -1};
 
 std::atomic<int> record_descriptor{-1};
@@ -148,6 +160,9 @@ struct Interval final {
 	std::uint64_t performance_ns{};
 	std::uint64_t cycles{};
 	std::uint64_t energy_nj{};
+	std::uint64_t underruns{};
+	std::uint64_t throttle_ns{};
+	std::uint64_t raise_ns{};
 };
 
 /* One checkpoint's figures in MiB, as the history keeps them. */
@@ -257,10 +272,16 @@ Text &figure(Text &text, bool known, std::uint64_t value) noexcept
 constexpr std::uint64_t nanoseconds_per_millisecond = 1'000'000;
 
 /* "h SECONDS ... OTHER SPAN FRAMES GAP THERMAL PRESSURE COMPRESSED INTERNAL
- * RELIEFS SHED RENEWALS LARGEST CPU VCPU PERF MHZ ENERGY": the figures in MiB,
- * milliseconds and counts; the CPU times in milliseconds; PERF the percent of
- * the CPU time spent on performance cores; MHZ the cycles per CPU second;
- * ENERGY in millijoules. The row of the older history sums its window. */
+ * RELIEFS SHED RENEWALS LARGEST CPU VCPU PERF MHZ ENERGY UNDERRUNS
+ * THROTTLE/RAISE": the
+ * figures in MiB, milliseconds and counts; the CPU times in milliseconds; PERF
+ * the percent of the CPU time spent on performance cores; MHZ the cycles per
+ * CPU second; ENERGY in millijoules; UNDERRUNS the host output's underruns,
+ * both playback streams' added (platform/audio_figures.hpp); THROTTLE/RAISE the
+ * milliseconds in the row's
+ * time that the application held the vCPUs down and that it raised them
+ * (platform/background_figures.hpp), as one word. The row of the older history
+ * sums its window. */
 Text &history_line(Text &text, const HistoryEntry &entry, bool older) noexcept
 {
 	text.text("h ").number(entry.seconds)
@@ -302,6 +323,18 @@ Text &history_line(Text &text, const HistoryEntry &entry, bool older) noexcept
 		run.cpu_ns != 0 && run.cycles != 0, run.cycles * 1000 /
 		std::max<std::uint64_t>(run.cpu_ns, 1));
 	figure(text, has(RunFigures::usage), run.energy_nj / 1'000'000);
+	figure(text, has(RunFigures::audio), run.underruns);
+	if (has(RunFigures::background)) {
+		constexpr std::uint64_t most = 999999;
+		text.text(" ")
+			.number(static_cast<std::int64_t>(std::min(
+				run.throttle_ns / nanoseconds_per_millisecond, most)))
+			.text("/")
+			.number(static_cast<std::int64_t>(std::min(
+				run.raise_ns / nanoseconds_per_millisecond, most)));
+	} else {
+		text.text(" -");
+	}
 	return text.text("\n");
 }
 
@@ -419,6 +452,16 @@ Interval interval_between(const RunFigures &now, const RunFigures &before,
 		interval.known |= RunFigures::cycle_count;
 		interval.cycles = delta(now.cycles, before.cycles);
 	}
+	if (both(RunFigures::audio)) {
+		interval.known |= RunFigures::audio;
+		interval.underruns =
+			delta(now.audio_underruns, before.audio_underruns);
+	}
+	if (both(RunFigures::background)) {
+		interval.known |= RunFigures::background;
+		interval.throttle_ns = delta(now.throttle_ns, before.throttle_ns);
+		interval.raise_ns = delta(now.raise_ns, before.raise_ns);
+	}
 	return interval;
 }
 
@@ -439,6 +482,9 @@ void add(Interval &total, const Interval &part) noexcept
 	total.performance_ns += part.performance_ns;
 	total.cycles += part.cycles;
 	total.energy_nj += part.energy_nj;
+	total.underruns += part.underruns;
+	total.throttle_ns += part.throttle_ns;
+	total.raise_ns += part.raise_ns;
 }
 
 /* A row of the history and which kind it is. */
@@ -518,6 +564,9 @@ void write_memory_slot(int descriptor, bool beginning) noexcept
 		}
 	}
 	text.text("\n");
+	if (const std::size_t size =
+		    entitlements_line_size.load(std::memory_order_acquire))
+		text.text(std::string_view{entitlements_line, size}).text("\n");
 	if (const auto reader = terms_reader.load(std::memory_order_acquire)) {
 		const std::int64_t clock = steady_ms();
 		const bool read_malloc = memory_malloc_reading_due(
@@ -596,7 +645,7 @@ void write_memory_slot(int descriptor, bool beginning) noexcept
 		text.text("history seconds footprint available guest gpu graphics "
 			"cache heaps malloc other span frames gap thermal pressure "
 			"compressed internal reliefs shed renewals largest cpu vcpu "
-			"perf mhz energy\n");
+			"perf mhz energy underruns throttle/raise\n");
 		Row rows[history_rows];
 		const std::size_t count = collect_rows(rows);
 		for (std::size_t n = first_row_that_fits(rows, count,
@@ -929,7 +978,12 @@ void camera_line(FixedText &text, CameraLineKind kind,
 		 * (a tablet that boots turned). */
 		if (c.platformStated != c.stated)
 			text.text(" platform ").number(c.platformStated);
-		text.text(" turn ").number(c.turn).text(" earlier ");
+		text.text(" turn ").number(c.turn);
+		/* The half turn the host applies to every picture of the camera
+		 * (a front camera mounted at 90 states 270), where it does. */
+		if (c.presentationTurn != 0)
+			text.text(" hostturn ").number(c.presentationTurn);
+		text.text(" earlier ");
 		camera_yes_no(text, c.earlier);
 		text.text(" anchor ");
 		camera_size(text, c.anchorWidth, c.anchorHeight);
@@ -1239,8 +1293,7 @@ KnownValue<known_key_capacity> known_key;
 KnownValue<known_serial_capacity> known_serial;
 KnownValue<known_zone_capacity> known_zone;
 
-/* What stands where a value was taken out; the same words the application's
- * start log puts (`SendFeedbackStartLog.masked`). */
+/* What stands where a value was taken out. */
 constexpr std::string_view masked_value{"<masked>"};
 constexpr std::string_view masked_zone{"<time zone>"};
 constexpr std::string_view masked_address{"<address>"};
@@ -1508,6 +1561,14 @@ std::size_t format_state(char *buffer, char *scratch, SessionEnd end,
 				boot_signal.init_observed() ? "unfinished" : "unobserved")
 			.text("\nrestarts ")
 			.number(boot_restarts.load(std::memory_order_relaxed));
+	if (boot_reported.load(std::memory_order_relaxed)) {
+		switch (boot_ramdisk.load(std::memory_order_relaxed)) {
+		case BootRamdisk::stock: record.text("\nramdisk stock"); break;
+		case BootRamdisk::root: record.text("\nramdisk root"); break;
+		case BootRamdisk::recovery: record.text("\nramdisk recovery"); break;
+		case BootRamdisk::unreported: break;
+		}
+	}
 	if (!message.empty()) {
 		record.text("\nmessage ");
 		keep_masked(record, scratch, message, false);
@@ -1963,6 +2024,12 @@ void set_session_boot_facts(bool console_reports_completion,
 	boot_reported.store(console_reports_completion,
 		std::memory_order_relaxed);
 	boot_restarts.store(restarts, std::memory_order_relaxed);
+	boot_ramdisk.store(BootRamdisk::unreported, std::memory_order_relaxed);
+}
+
+void set_session_boot_ramdisk(BootRamdisk ramdisk) noexcept
+{
+	boot_ramdisk.store(ramdisk, std::memory_order_relaxed);
 }
 
 void set_network_notice(NetworkNotice notice) noexcept
@@ -1971,6 +2038,34 @@ void set_network_notice(NetworkNotice notice) noexcept
 		notice_now.exchange(notice, std::memory_order_relaxed);
 	if (notice != NetworkNotice::none && notice != before)
 		notice_times.fetch_add(1, std::memory_order_relaxed);
+}
+
+void capture_process_entitlements() noexcept
+{
+	static const bool captured = [] {
+		try {
+#if TARGET_OS_OSX
+			constexpr auto where = platform::EntitlementPlatform::macos;
+#elif TARGET_OS_SIMULATOR
+			constexpr auto where = platform::EntitlementPlatform::ios_simulator;
+#else
+			constexpr auto where = platform::EntitlementPlatform::ios_device;
+#endif
+			const auto run = platform::os_limited_free_address_run(
+				guest_memory::native_window_floor_bytes);
+			const auto reading = platform::os_read_process_entitlements(where,
+				run, guest_memory::measured_address_space_guest_memory_mib(run));
+			const std::string line =
+				"entitlements " + platform::describe_process_entitlements(reading);
+			const std::size_t size =
+				std::min(line.size(), entitlements_line_capacity);
+			std::memcpy(entitlements_line, line.data(), size);
+			entitlements_line_size.store(size, std::memory_order_release);
+		} catch (...) {
+		}
+		return true;
+	}();
+	(void)captured;
 }
 
 void end_session_record(SessionEnd end, int status,
@@ -2092,6 +2187,7 @@ void reset_session_record() noexcept
 	boot_signal.reset();
 	boot_reported.store(false, std::memory_order_relaxed);
 	boot_restarts.store(0, std::memory_order_relaxed);
+	boot_ramdisk.store(BootRamdisk::unreported, std::memory_order_relaxed);
 	crash_recorded.store(false, std::memory_order_release);
 	while (state_checkpointing.test_and_set(std::memory_order_seq_cst))
 		sched_yield();

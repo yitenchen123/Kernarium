@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace uml::runtime {
 
@@ -35,13 +36,29 @@ inline constexpr unsigned maximum_guest_cpu_count = 64;
 [[nodiscard]] bool set_translation_cache_budget(std::size_t total_bytes,
 	unsigned executors, std::size_t per_executor_bytes) noexcept;
 
+/* Whether this build carries the ahead-of-time component at all
+ * (cpu/engine_factory.hpp). */
+[[nodiscard]] bool aot_in_build() noexcept;
+
+/* Whether the cache budget a JIT run would set funds the tables of
+ * ahead-of-time code too (cpu/engine_factory.hpp). */
+[[nodiscard]] bool translation_cache_funds_aot(std::size_t total_bytes,
+	unsigned executors, std::size_t per_executor_bytes) noexcept;
+
 /* A launch's word on ahead-of-time code (--aot=) and the release the launch
  * boots (null for a guest that is not an Android release), before the run's
  * first executor: false when it cannot be kept (cpu/engine_factory.hpp). */
 using AotSelection = ::uml::cpu::AotSelection;
 using AotRelease = ::uml::cpu::AotRelease;
 [[nodiscard]] bool select_aot(AotSelection selection,
-	const AotRelease *release) noexcept;
+	const AotRelease *release, std::string_view forced_off = {}) noexcept;
+/* The end of a session of the process: its guest was released after a clean
+ * power-off, so the next run's select_aot chooses afresh. */
+void end_aot_session() noexcept;
+/* The session's choice as it stands, and putting it back: a start that took
+ * the choice and failed before its guest ran leaves it as it was. */
+[[nodiscard]] int aot_choice() noexcept;
+void restore_aot_choice(int choice) noexcept;
 
 [[nodiscard]] bool acquire_translation_cache_run_session() noexcept;
 void release_translation_cache_run_session() noexcept;
@@ -74,7 +91,6 @@ void set_process_memory_limit(std::size_t bytes) noexcept;
 std::size_t set_gadget_cache_budget(std::size_t guest_memory_bytes,
 	std::size_t bytes, unsigned executors) noexcept;
 
-#ifndef UML_APP_STORE_RUNTIME
 /* JIT on an iOS device, where a debugger the user attached prepares the
  * executable memory once per process (cpu/jit_memory/executable_memory.hpp).
  * The JIT's cache takes the gadget cache's budget there (jit_cache_budget_for),
@@ -98,6 +114,13 @@ using JitMemoryStatus = ::uml::cpu::JitMemoryStatus;
 	std::size_t guest_memory_bytes, unsigned executors,
 	std::size_t per_executor_bytes) noexcept;
 
+/* Whether prepare_jit_memory with the same arguments would answer ready
+ * without asking a debugger: the executable memory the process prepared holds
+ * what that budget needs, and the budget is the one published or none is. It
+ * reads and changes nothing, so any thread may ask it at any time. */
+[[nodiscard]] bool jit_memory_prepared_for(std::size_t guest_memory_bytes,
+	unsigned executors, std::size_t per_executor_bytes) noexcept;
+
 /* Whether a debugger is attached to the process, and tells it to detach, for a
  * process that will not use JIT. */
 [[nodiscard]] bool jit_debugger_attached() noexcept;
@@ -107,7 +130,6 @@ void release_jit_debugger() noexcept;
  * bytes, zero before any. A run that does not use it still carries it, so the
  * run's memory plan counts it. */
 [[nodiscard]] std::size_t prepared_jit_region_bytes() noexcept;
-#endif
 
 /* Parses a byte count with an optional K/M/G suffix. Zero if unparsable. */
 [[nodiscard]] std::size_t parse_translation_cache_quantity(

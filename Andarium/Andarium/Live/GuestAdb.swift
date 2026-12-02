@@ -10,7 +10,7 @@ nonisolated struct VsockConnector: AdbConnector, GuestStreamOpener {
     /// How long one attempt waits for the guest to answer; the session asks
     /// again until its connect limit.
     static let attemptTimeoutMilliseconds: UInt32 = 3000
-    /// How long a computer's connection waits for the guest: it asks again
+    /// How long a client's connection waits for the guest: it asks again
     /// itself when this one fails.
     static let networkAttemptTimeoutMilliseconds: UInt32 = 5000
 
@@ -30,7 +30,7 @@ nonisolated struct VsockConnector: AdbConnector, GuestStreamOpener {
         DescriptorTransport(descriptor: try open(timeout: Self.attemptTimeoutMilliseconds))
     }
 
-    /// A stream for a computer on the network; the bridge owns it.
+    /// A stream for a client of the listener; the bridge owns it.
     func openStream() throws -> Int32 {
         try open(timeout: Self.networkAttemptTimeoutMilliseconds)
     }
@@ -361,6 +361,28 @@ nonisolated struct AdbGuestOperations: Sendable {
         return outcome
     }
 
+    /// Installs one APK from the file `open` opens, on the thread of the
+    /// operation, so that the file that is checked is the file that is sent.
+    /// For the release's own Magisk app (`RootRelease.openApk`); cancellable
+    /// while it is sent, and nothing of it needs undoing in the guest.
+    func installReleaseApk(
+        name: String, open: @escaping @Sendable () throws -> FileChunkReader,
+        update: @escaping @Sendable (BusyUpdate) -> Void
+    ) async throws {
+        guard let identity else { throw AdbFailure(.keyRejected, activity: .installApp) }
+        let device = device
+        let hostFree = hostFree
+        do {
+            try await AdbOperationRunner.run(identity: identity, clock: clock, connector: connector) { session in
+                try ApkInstallOperation.sendPlain(
+                    session: session, reader: open(), name: name, device: device, bypassLowTargetSdkBlock: false,
+                    hostFree: hostFree, update: update)
+            }
+        } catch {
+            throw AdbOperationRunner.presented(error, activity: .installApp)
+        }
+    }
+
     /// Undoes what an install left in the guest, on connections of their own
     /// that a cancelled task cannot end: the session that was not committed,
     /// and the partial file of a data copy that did not finish. The ledger is
@@ -396,7 +418,7 @@ nonisolated struct AdbGuestOperations: Sendable {
             try session.run { connection in
                 session.watchdog.arm(idle: .seconds(15), overall: .seconds(30))
                 let stream = try connection.open(PackageInstallCommand.abandonSession(id))
-                _ = try stream.readToEnd(limit: 64 * 1024)
+                _ = try stream.readToEnd(limit: PackageInstallCommand.replyBudgetBytes)
             }
         }
     }

@@ -6,6 +6,7 @@ from __future__ import annotations
 __import__("sys").dont_write_bytecode = True
 
 import argparse
+import collections
 import functools
 import hashlib
 import io
@@ -18,6 +19,7 @@ import zipfile
 import zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
+from collections.abc import Callable
 from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -207,6 +209,21 @@ VENDOR_MULTILIB_PROPERTIES = {
 }
 
 
+# "Start in safe mode": the host passes androidboot.kernarium.safe_mode=1 on the first boot of a run
+# (ro.boot.kernarium.safe_mode in the guest), and one platform init file turns it into ro.sys.safemode, which
+# is Android's own safe-mode switch and the property Magisk reads to turn its modules and Zygisk off. It is a
+# system_ext file because ro.sys.safemode is a system-internal property that vendor_init may not set. The file
+# is exactly one action, and nothing else sets the property: an image that set it always would be in safe
+# mode at every boot.
+SAFE_MODE_RC = "SYSTEM_EXT/etc/init/kernarium_safe_mode.rc"
+SAFE_MODE_PROPERTY = "ro.sys.safemode"
+SAFE_MODE_ARGUMENT_PROPERTY = "ro.boot.kernarium.safe_mode"
+SAFE_MODE_LINES = [
+    f"on early-init && property:{SAFE_MODE_ARGUMENT_PROPERTY}=1",
+    f"setprop {SAFE_MODE_PROPERTY} 1",
+]
+
+
 REQUIRED_ENTRIES = {
     "VENDOR/bin/hw/android.hardware.sensors-service.multihal",
     "VENDOR/etc/sensors/hals.conf",
@@ -222,6 +239,13 @@ REQUIRED_ENTRIES = {
     "VENDOR/bin/hw/android.hardware.thermal-service.andarium",
     "VENDOR/etc/init/android.hardware.thermal-service.andarium.rc",
     "VENDOR/etc/vintf/manifest/android.hardware.thermal-service.andarium.xml",
+    "VENDOR/bin/hw/android.hardware.bluetooth-service.andarium",
+    "VENDOR/etc/init/android.hardware.bluetooth-service.andarium.rc",
+    "VENDOR/etc/vintf/manifest/android.hardware.bluetooth-service.andarium.xml",
+    "VENDOR/etc/permissions/kernarium_bluetooth/android.hardware.bluetooth.xml",
+    "VENDOR/etc/permissions/kernarium_bluetooth/android.hardware.bluetooth_le.xml",
+    "VENDOR/etc/permissions/kernarium_bluetooth/kernarium_bluetooth_settings.xml",
+    "SYSTEM_EXT/etc/init/kernarium_bluetooth.rc",
     "VENDOR/etc/displayconfig/default.xml",
     "VENDOR/bin/kernarium_gamepad",
     "VENDOR/etc/init/kernarium_gamepad.rc",
@@ -242,6 +266,7 @@ REQUIRED_ENTRIES = {
     "IMAGES/userdata.img",
     "IMAGES/vendor.img",
     "META/init_boot_filesystem_config.txt",
+    "META/system_ext_filesystem_config.txt",
     "META/kernel_configs.txt",
     "META/kernel_version.txt",
     "META/misc_info.txt",
@@ -272,10 +297,13 @@ REQUIRED_ENTRIES = {
     "SYSTEM_EXT/etc/init/kernarium_time_zone.rc",
     "SYSTEM_EXT/bin/kernarium_keyboard_default.sh",
     "SYSTEM_EXT/etc/init/kernarium_keyboard_default.rc",
+    SAFE_MODE_RC,
     "SYSTEM_EXT/bin/kernarium_oldapp",
     "SYSTEM_EXT/framework/kernarium_oldapp.jar",
     "SYSTEM_EXT/bin/kernarium_apps",
     "SYSTEM_EXT/framework/kernarium_apps.jar",
+    "SYSTEM_EXT/bin/kernarium_media",
+    "SYSTEM_EXT/framework/kernarium_media.jar",
     "VENDOR/usr/keylayout/Vendor_1af4_Product_0002.kl",
     "VENDOR/usr/idc/Vendor_1af4_Product_0003.idc",
     "VENDOR/usr/idc/Vendor_1af4_Product_0004.idc",
@@ -302,7 +330,6 @@ REQUIRED_ENTRIES = {
     f"VENDOR/etc/seccomp_policy/{VIDEO_ENCODER_SECCOMP_EXTENDED}",
     f"VENDOR/etc/vintf/manifest/{VIDEO_ENCODER_SERVICE}.xml",
     "VENDOR/lib64/libc2plugin_store.so",
-    "VENDOR/etc/permissions/bluetooth_excluded_hardware.xml",
     "VENDOR/etc/permissions/handheld_core_hardware.xml",
     "VENDOR/etc/primary_audio_policy_configuration.xml",
     "VENDOR/etc/r_submix_audio_policy_configuration.xml",
@@ -320,10 +347,19 @@ REQUIRED_ENTRIES = {
     "VENDOR/overlay/KernariumWifiOverlay.apk",
     # The overlay that releases PinnerService's home app pin.
     "VENDOR/overlay/KernariumPinnerOverlay.apk",
-    # The service that delivers the host's text messages (overlay/sms).
+    # The service that delivers the host's text messages (overlay/sms), the holder of its vsock port, and the
+    # script that starts the service when a connection waits (overlay/sms/listener).
     "SYSTEM_EXT/app/KernariumSms/KernariumSms.apk",
+    "SYSTEM_EXT/bin/kernarium_sms_listener",
+    "SYSTEM_EXT/bin/kernarium_sms_wake.sh",
+    "SYSTEM_EXT/etc/init/kernarium_sms_listener.rc",
     # The application that draws the launcher applications' icons for kernarium_apps (overlay/app_icons).
     "SYSTEM_EXT/app/KernariumIcons/KernariumIcons.apk",
+    # The display edges helper (overlay/edges) and the allowlist that grants it its one privileged permission.
+    "SYSTEM_EXT/priv-app/KernariumEdges/KernariumEdges.apk",
+    "SYSTEM_EXT/etc/permissions/privapp-permissions-android.kernarium.edges.xml",
+    # The helper's exemption from battery saver, which defers the job that takes a request.
+    "SYSTEM_EXT/etc/sysconfig/power-save-android.kernarium.edges.xml",
     *ABI_LIST_PROPERTY_FILES,
     *MESA_ELF_ENTRIES,
     *MESA_HAL_ENTRIES,
@@ -409,6 +445,9 @@ TARGET_PARTITIONS = {"SYSTEM", "SYSTEM_EXT", "PRODUCT", "VENDOR", "ODM"}
 # built for both ABIs: the bootstrap linker that starts the first processes.
 ELF32_BIN_EXCEPTIONS = {"SYSTEM/bin/bootstrap/linker"}
 FORBIDDEN_STATIC_ENTRIES = {
+    # The inherited product's unavailable-feature file for Bluetooth would take the
+    # features back that the kernarium_bluetooth directory declares for a host that offers it.
+    "VENDOR/etc/permissions/bluetooth_excluded_hardware.xml",
     "IMAGES/super.img",
     "IMAGES/super_empty.img",
     "IMAGES/system_other.img",
@@ -594,9 +633,9 @@ def camera_layout_files() -> frozenset[str]:
     """The files of the camera layouts, by their path in the target-files archive."""
     return frozenset(camera_layouts.installed())
 
+# The Bluetooth features are not in this set: they are declared in one directory of their own
+# and nowhere else (BLUETOOTH_FEATURES).
 FORBIDDEN_FEATURE_NAMES = {
-    "android.hardware.bluetooth",
-    "android.hardware.bluetooth_le",
     "android.hardware.context_hub",
     "android.hardware.ethernet",
     "android.hardware.fingerprint",
@@ -830,7 +869,8 @@ WIFI_NETWORK_TRANSITION = re.compile(
     re.MULTILINE,
 )
 # Once boot has settled a script kills the cached processes of a reviewed list of apps the
-# system starts at boot (overlay/tools/kernarium_reclaim_boot_apps.sh), in a core domain of its
+# system starts at boot, or that the first listing of the launcher applications starts
+# (overlay/tools/kernarium_reclaim_boot_apps.sh), in a core domain of its
 # own on system_ext (overlay/sepolicy/system_ext/private). Their receivers and bindings stay;
 # only `cmd activity kill` runs on them, which kills nothing the system would not have chosen,
 # and never `kill-all` or `force-stop`, which cancel alarms and jobs. Each entry is a package
@@ -849,10 +889,15 @@ RECLAIM_APPS = (
     ("com.android.rkpdapp", ("com.android.rkpdapp",)),
     ("com.android.statementservice", ("com.android.statementservice",)),
     ("com.android.healthconnect.controller", ("com.android.healthconnect.controller",)),
+    ("com.android.messaging", ("com.android.messaging",)),
+    # The SMS provider's process is named com.android.phone.
+    ("com.android.providers.telephony", ("com.android.phone",)),
+    ("com.kernarium.icons", ("com.kernarium.icons",)),
 )
+RECLAIM_KILL = 'cmd activity kill --user 0 "$pkg"'
 RECLAIM_SCRIPT_REQUIRED = (
     "dumpsys activity lru",
-    'cmd activity kill --user 0 "$pkg"',
+    RECLAIM_KILL,
     RECLAIM_SETTLE,
 )
 RECLAIM_SCRIPT_FORBIDDEN = (
@@ -867,6 +912,10 @@ RECLAIM_SCRIPT_FORBIDDEN = (
     "set-inactive",
     "stop-app",
 )
+# Outside the one reviewed kill, the script runs nothing that ends a process (a command word, not part
+# of a dotted name), and it assigns the list once.
+RECLAIM_OTHER_KILL = re.compile(r"(?<![\w.])(?:kill|pkill|killall|am)(?![\w.])|force-stop")
+RECLAIM_LIST_ASSIGNMENT = re.compile(r"\breclaim_list\s*\+?=")
 RECLAIM_LIST = re.compile(r"^reclaim_list='\n(.*?)^'$", re.MULTILINE | re.DOTALL)
 RECLAIM_TRANSITION = re.compile(
     rb"^\(typetransition init(?:_[0-9]+)? kernarium_reclaim_boot_apps_exec process "
@@ -970,6 +1019,23 @@ APPS_WRAPPER_REQUIRED = (
     "CLASSPATH=$base/framework/kernarium_apps.jar",
     "base=/system_ext",
     f"exec app_process $base/bin {APPS_CLASS}",
+)
+# The media reader of the Lock Screen's Now Playing (overlay/media_bridge) is the same kind of shell tool. It keeps no
+# property and no file and the shell domain reaches the media session service as it is, so it has no policy of its own
+# for the verifier to check; the property that names its protocol version is the publisher's to read.
+MEDIA_COMMAND = "kernarium_media"
+MEDIA_WRAPPER = "SYSTEM_EXT/bin/kernarium_media"
+# The mode of an installed file is the one that the partition's filesystem config gives it, not the one of the file
+# in the target-files tree (the build stages a command as 644 and installs it as 755).
+SYSTEM_EXT_FILESYSTEM_CONFIG = "META/system_ext_filesystem_config.txt"
+MEDIA_FILESYSTEM_PATH = "system_ext/bin/kernarium_media"
+MEDIA_JAR = "SYSTEM_EXT/framework/kernarium_media.jar"
+MEDIA_CLASS = "com.kernarium.media.Main"
+MEDIA_WRAPPER_REQUIRED = (
+    "#!/system/bin/sh",
+    "CLASSPATH=$base/framework/kernarium_media.jar",
+    "base=/system_ext",
+    f"exec app_process $base/bin {MEDIA_CLASS}",
 )
 OLDAPP_PROPERTY_PREFIX = "persist.sys.kernarium.oldapp."
 OLDAPP_PROPERTY_TYPE = "kernarium_oldapp_prop"
@@ -1109,7 +1175,11 @@ def reject_nonstatic_payload(path: PurePosixPath) -> None:
         fail(f"Cuttlefish fstab is forbidden: {path}")
     if any(part in FORBIDDEN_APP_DIRECTORIES for part in path.parts):
         fail(f"unneeded built-in application payload is forbidden: {path}")
-    if path.name in FORBIDDEN_FEATURE_DECLARATIONS and "permissions" in path.parts:
+    if (
+        path.name in FORBIDDEN_FEATURE_DECLARATIONS
+        and "permissions" in path.parts
+        and canonical not in BLUETOOTH_FEATURE_FILES
+    ):
         fail(f"absent hardware feature declaration is forbidden: {path}")
 
 
@@ -1139,6 +1209,24 @@ def check_apex_payload_filesystem(
             payload = apex.getinfo("apex_payload.img")
             with apex.open(payload) as source:
                 prefix = source.read(APEX_PAYLOAD_MAGIC_SIZE)
+                # SystemConfig reads the permission files of every APEX with the flags that allow features:
+                # the .xml files of a payload stay readable in its bytes (the compress hints), and a declaration
+                # of either Bluetooth feature there would give a host that offers none an adapter.
+                chunk, carry = prefix, b""
+                while chunk:
+                    window = carry + chunk
+                    if BLUETOOTH_FEATURE_DECLARATION.search(window):
+                        fail(f"APEX {info.filename} declares a Bluetooth feature: only {BLUETOOTH_PERMISSION_DIRECTORY} does")
+                    # A window of raw bytes cannot tell a comment from an element (a comment may open in an earlier
+                    # window, or in another file of the payload), so a match inside a comment is refused too: the
+                    # safe side. A file that parses is read by its elements (overrides_bluetooth_settings).
+                    if BLUETOOTH_COMPONENT_OVERRIDE.search(window):
+                        fail(
+                            f"APEX {info.filename} overrides a Settings page that needs Bluetooth: only "
+                            f"{BLUETOOTH_SETTINGS_FILE} does"
+                        )
+                    carry = window[-512:]
+                    chunk = source.read(1 << 20)
     except (KeyError, OSError, zipfile.BadZipFile) as error:
         fail(f"cannot inspect APEX payload {info.filename}: {error}")
     if prefix[EXT4_MAGIC_OFFSET : EXT4_MAGIC_OFFSET + len(EXT4_MAGIC)] == EXT4_MAGIC:
@@ -1602,6 +1690,7 @@ def check_boot_policy(
         ),
         read_small(archive, infos["SYSTEM_EXT/bin/kernarium_keyboard_default.sh"]),
     )
+    check_safe_mode(archive, infos)
     check_oldapp_switch(
         read_small(archive, infos[OLDAPP_WRAPPER]),
         read_small(archive, infos[OLDAPP_JAR]),
@@ -1611,6 +1700,12 @@ def check_boot_policy(
         read_small(archive, infos[APPS_WRAPPER]),
         read_small(archive, infos[APPS_JAR]),
         set(infos),
+    )
+    check_media_command(
+        read_small(archive, infos[MEDIA_WRAPPER]),
+        read_small(archive, infos[MEDIA_JAR]),
+        set(infos),
+        read_small(archive, infos[SYSTEM_EXT_FILESYSTEM_CONFIG], PLATFORM_POLICY_LIMIT).decode("utf-8", errors="strict"),
     )
     check_icons_app(
         archive,
@@ -2849,6 +2944,11 @@ SERVICES_JAR_MARKERS = (
     ),
     (b"kernarium_compass", "the directory that SystemConfig topic reads"),
     (
+        b"ro.boot.kernarium.bluetooth",
+        "the SystemConfig topic that reads the Bluetooth features for a host that offers Bluetooth",
+    ),
+    (b"kernarium_bluetooth", "the directory that SystemConfig topic reads"),
+    (
         b"kernarium: no reminder for a camera that the hardware toggle blocks",
         "the SensorPrivacyService topic that withholds the reminder of a camera under the hardware toggle",
     ),
@@ -3311,6 +3411,31 @@ def init_commands(text: str) -> list[list[str]]:
     return commands
 
 
+def check_safe_mode(archive: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo]) -> None:
+    """The one init file that sets ro.sys.safemode does so once, for the host's argument, and no other init
+    file sets it (build.prop is checked with every property file)."""
+    payload = read_small(archive, infos[SAFE_MODE_RC]).decode("utf-8", errors="strict")
+    lines = [
+        " ".join(line.split())
+        for line in payload.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if lines != SAFE_MODE_LINES:
+        fail(
+            f"{SAFE_MODE_RC} is not the one action {SAFE_MODE_LINES[0]!r} with the one command "
+            f"{SAFE_MODE_LINES[1]!r}: {lines}"
+        )
+    for name in sorted(infos):
+        if name == SAFE_MODE_RC or infos[name].is_dir() or not name.endswith(".rc"):
+            continue
+        for command in init_commands(read_small(archive, infos[name]).decode("utf-8", errors="replace")):
+            if len(command) >= 2 and command[0] == "setprop" and command[1] == SAFE_MODE_PROPERTY:
+                fail(
+                    f"{name} sets {SAFE_MODE_PROPERTY}: only {SAFE_MODE_RC} does, for the host's one-shot "
+                    "safe-mode argument"
+                )
+
+
 def check_motion_properties_in_init(archive: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo]) -> None:
     """The launch alone states what the host feeds: no init script of the image sets the properties the
     sensors' list and the compass feature follow (build.prop is checked with every property file). A command
@@ -3320,10 +3445,10 @@ def check_motion_properties_in_init(archive: zipfile.ZipFile, infos: dict[str, z
             continue
         for command in init_commands(read_small(archive, infos[name]).decode("utf-8", errors="replace")):
             if len(command) >= 2 and command[0] == "setprop" and command[1] in (
-                    MOTION_ORIENTATION_PROPERTY, MOTION_COMPASS_PROPERTY):
+                    MOTION_ORIENTATION_PROPERTY, MOTION_COMPASS_PROPERTY, BLUETOOTH_PROPERTY):
                 fail(
                     f"{name} sets {command[1]}: the launch alone states whether the host feeds the "
-                    "device-orientation sensor and has a magnetometer"
+                    "device-orientation sensor, has a magnetometer and offers Bluetooth"
                 )
 
 
@@ -3529,7 +3654,7 @@ THERMAL_FILE_CONTEXT = re.compile(
 # partitions, so a product copy would take the map away.
 DISPLAY_CONFIG_DEFAULT = "VENDOR/etc/displayconfig/default.xml"
 DISPLAY_CONFIG_SHADOW = "PRODUCT/etc/displayconfig/default.xml"
-DISPLAY_CONFIG_POINT = ("severe", "0", "30")
+DISPLAY_CONFIG_POINTS = (("moderate", "0", "60"), ("severe", "0", "30"))
 
 
 def check_single_hal_declaration(
@@ -3592,6 +3717,348 @@ def check_thermal_hal(archive: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo
     if not THERMAL_FILE_CONTEXT.search(read_small(archive, infos["VENDOR/etc/selinux/vendor_file_contexts"])):
         fail("vendor_file_contexts does not give the thermal HAL its hal_thermal_default_exec label")
     check_default_display_config(archive, infos)
+
+
+# Bluetooth (overlay/bluetooth) is offered only to a host that says so at boot
+# (androidboot.kernarium.bluetooth=1, ro.boot.kernarium.bluetooth in the guest): then init starts the
+# Bluetooth HAL, a platform rc sets the stack to Low Energy GATT alone, and SystemConfig (the p0007
+# topic) reads the permission directory below, which holds the two features that make system_server
+# start the Bluetooth service and which nothing else reads. Nothing else may declare either feature
+# or take it away, since either would give a host without Bluetooth an adapter or a host with it
+# none; the HAL's fragment declares IBluetoothHci/default on every boot (an AIDL service that is not
+# declared cannot register) and no other Bluetooth HAL is declared. The launch alone sets the property.
+BLUETOOTH_HAL_NAME = "android.hardware.bluetooth"
+BLUETOOTH_SERVICE = "android.hardware.bluetooth-service.andarium"
+BLUETOOTH_BINARY = f"VENDOR/bin/hw/{BLUETOOTH_SERVICE}"
+BLUETOOTH_FRAGMENT = f"VENDOR/etc/vintf/manifest/{BLUETOOTH_SERVICE}.xml"
+BLUETOOTH_INTERFACE = "android.hardware.bluetooth.IBluetoothHci/default"
+BLUETOOTH_PROPERTY = "ro.boot.kernarium.bluetooth"
+BLUETOOTH_FEATURES = ("android.hardware.bluetooth", "android.hardware.bluetooth_le")
+BLUETOOTH_PERMISSION_DIRECTORY = "VENDOR/etc/permissions/kernarium_bluetooth"
+BLUETOOTH_FEATURE_FILES = {
+    f"{BLUETOOTH_PERMISSION_DIRECTORY}/{feature}.xml": feature for feature in BLUETOOTH_FEATURES
+}
+# The Settings pages that need Bluetooth are disabled in the application's manifest and enabled for a
+# host that offers it by a component override in the same directory (SystemConfig applies it to the
+# packages as they are scanned, so no component state is written and none outlives a boot).
+BLUETOOTH_SETTINGS_FILE = f"{BLUETOOTH_PERMISSION_DIRECTORY}/kernarium_bluetooth_settings.xml"
+BLUETOOTH_SETTINGS_PACKAGE = "com.android.settings"
+BLUETOOTH_SETTINGS_COMPONENTS = frozenset(
+    {
+        "com.android.settings.Settings$ConnectedDeviceDashboardActivity",
+        "com.android.settings.Settings$AdvancedConnectedDeviceActivity",
+        "com.android.settings.Settings$BluetoothDashboardActivity",
+        "com.android.settings.Settings$BluetoothDeviceDetailActivity",
+        "com.android.settings.Settings$PreviouslyConnectedDeviceActivity",
+        "com.android.settings.bluetooth.BluetoothSettings",
+        "com.android.settings.Settings$BluetoothSettingsActivity",
+    }
+)
+# An attribute of an XML start tag; a quoted value may hold a '>'. The patterns below read raw bytes, so
+# they match the attributes of a tag in any order.
+XML_ATTRIBUTE = rb"""\s+[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*')"""
+# A <component> of one of those pages, in the raw bytes of an XML file (a window of an APEX payload, a file that
+# does not parse), spelt in full or, as SystemConfig also reads it, relative to the package (".Settings$X").
+# A file that parses is read by its elements: overrides_bluetooth_settings.
+BLUETOOTH_COMPONENT_OVERRIDE = re.compile(
+    rb"<component(?:" + XML_ATTRIBUTE + rb")*?\s+class\s*=\s*[\"'](?:"
+    + b"|".join(
+        re.escape(spelling.encode())
+        for name in sorted(BLUETOOTH_SETTINGS_COMPONENTS)
+        for spelling in (name, name[len(BLUETOOTH_SETTINGS_PACKAGE) :])
+    )
+    + rb")[\"']"
+)
+BLUETOOTH_STACK_RC = "SYSTEM_EXT/etc/init/kernarium_bluetooth.rc"
+BLUETOOTH_BOOT_TRIGGER = ["on", "boot", "&&", f"property:{BLUETOOTH_PROPERTY}=1"]
+BLUETOOTH_STACK_TRIGGER = ["on", "early-init", "&&", f"property:{BLUETOOTH_PROPERTY}=1"]
+# What the platform rc sets, for a host that offers Bluetooth, and nothing else: GATT on, every other
+# profile of the inherited product off, and no vendor commands on the host's controller.
+BLUETOOTH_PROFILES_OFF = (
+    "a2dp.source", "asha.central", "avrcp.target", "bap.broadcast.assist", "bap.unicast.client",
+    "bas.client", "ccp.server", "csip.set_coordinator", "hap.client", "hfp.ag", "hid.device",
+    "hid.host", "map.server", "mcp.server", "opp", "pan.nap", "pan.panu", "pbap.server",
+    "vcp.controller",
+)
+BLUETOOTH_STACK_PROPERTIES = (
+    {"bluetooth.profile.gatt.enabled": "true"}
+    | {f"bluetooth.profile.{profile}.enabled": "false" for profile in BLUETOOTH_PROFILES_OFF}
+    | {"bluetooth.core.le.vendor_capabilities.enabled": "false", "bluetooth.ble.vnd.included": "false"}
+)
+# The options of the service block, and no others (init's order is free, a repeated one is a second option).
+BLUETOOTH_SERVICE_OPTIONS = (
+    ("class", "hal"),
+    ("disabled",),
+    ("group", "bluetooth"),
+    ("interface", "aidl", BLUETOOTH_INTERFACE),
+    ("user", "bluetooth"),
+)
+# A declaration of either Bluetooth feature, in the raw bytes of an XML file, whatever the order of its attributes.
+BLUETOOTH_FEATURE_DECLARATION = re.compile(
+    rb"<(?:unavailable-)?feature(?:" + XML_ATTRIBUTE + rb")*?\s+name\s*=\s*[\"']android\.hardware\.bluetooth(?:_le)?[\"']"
+)
+BLUETOOTH_MODE = 0o755
+BLUETOOTH_FILE_CONTEXT = re.compile(
+    re.escape(rb"/(vendor|system/vendor)/bin/hw/android\.hardware\.bluetooth-service\.andarium")
+    + rb"\s+u:object_r:hal_bluetooth_default_exec:s0"
+)
+
+
+FILESYSTEM_CONFIG_NAME = re.compile(r"META/(\w+_)?filesystem_config\.txt")
+# A listing shorter than this is a fixture's, not an image's: it says nothing of a file it lacks.
+FILESYSTEM_CONFIG_COMPLETE = 100
+
+
+def filesystem_config(
+    archive: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo]
+) -> tuple[dict[str, tuple[int, int, int]], int]:
+    """{path: (uid, gid, mode)} over every META/*filesystem_config.txt (the init_boot one is the ramdisk's;
+    the first record of a path wins), and the number of records read."""
+    records: dict[str, tuple[int, int, int]] = {}
+    count = 0
+    for name in sorted(infos):
+        if not FILESYSTEM_CONFIG_NAME.fullmatch(name) or "init_boot" in name or infos[name].is_dir():
+            continue
+        for line in read_small(archive, infos[name], 32 << 20).decode("utf-8", errors="replace").splitlines():
+            words = line.split()
+            if len(words) < 4 or words[0].startswith("#"):
+                continue
+            try:
+                record = (int(words[1]), int(words[2]), int(words[3], 8))
+            except ValueError:
+                continue
+            count += 1
+            records.setdefault(words[0], record)
+    return records, count
+
+
+def overrides_bluetooth_settings(raw: bytes) -> bool:
+    """True when an XML file overrides the enabled state of a Settings page that needs Bluetooth: a
+    <component-override> of the Settings package that has a <component> of one of them. A comment, another
+    component of the package and an override of another package do not count. A file that does not parse is
+    read as raw bytes, since SystemConfig applies what it has read before an error."""
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return BLUETOOTH_COMPONENT_OVERRIDE.search(raw) is not None
+    # SystemConfig expands a class name that starts with a dot against the override's package.
+    return any(
+        (BLUETOOTH_SETTINGS_PACKAGE + name if name.startswith(".") else name) in BLUETOOTH_SETTINGS_COMPONENTS
+        for override in root.iter("component-override")
+        if override.get("package") == BLUETOOTH_SETTINGS_PACKAGE
+        for component in override.iter("component")
+        for name in [component.get("class") or ""]
+    )
+
+
+def check_bluetooth(archive: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo]) -> None:
+    # The HAL: one fragment, and no other Bluetooth HAL in any manifest (the Cuttlefish HAL's APEX
+    # and the audio HAL's module are not installed).
+    for name, info in infos.items():
+        path = PurePosixPath(name)
+        if (
+            info.is_dir()
+            or path.suffix != ".xml"
+            or path.parts[0] not in TARGET_PARTITIONS
+            or path.parts[1:3] != ("etc", "vintf")
+            or not (path.name.startswith("manifest") or "manifest" in path.parts)
+            or name == BLUETOOTH_FRAGMENT
+        ):
+            continue
+        try:
+            root = ET.fromstring(read_small(archive, info))
+        except ET.ParseError as error:
+            fail(f"cannot parse VINTF manifest {name}: {error}")
+        for declared, _, _ in declared_hals(root):
+            if declared is not None and declared.startswith(BLUETOOTH_HAL_NAME):
+                fail(f"{name} declares {declared}: only {BLUETOOTH_FRAGMENT} declares a Bluetooth HAL")
+    try:
+        fragment = ET.fromstring(read_small(archive, infos[BLUETOOTH_FRAGMENT]))
+    except ET.ParseError as error:
+        fail(f"cannot parse {BLUETOOTH_FRAGMENT}: {error}")
+    hals = declared_hals(fragment)
+    if (
+        len(hals) != 1
+        or hals[0][0] != BLUETOOTH_HAL_NAME
+        or hals[0][1] not in (None, "1")
+        or hals[0][2] != ["IBluetoothHci/default"]
+        or any(hal.get("format") != "aidl" for hal in fragment.iter("hal"))
+    ):
+        fail(f"{BLUETOOTH_FRAGMENT} must declare exactly the AIDL IBluetoothHci/default at version 1: {hals}")
+
+    # The service starts only under the launch's property, for no one else.
+    script = read_small(archive, infos[f"VENDOR/etc/init/{BLUETOOTH_SERVICE}.rc"]).decode("utf-8", errors="strict")
+    lines = [line.strip() for line in script.splitlines() if line.strip() and not line.strip().startswith("#")]
+    service = [line for line in lines if line.startswith("service ")]
+    if len(service) != 1 or not re.fullmatch(
+        rf"service \S+ /vendor/bin/hw/{re.escape(BLUETOOTH_SERVICE)}", service[0]
+    ):
+        fail("the Bluetooth init script must define one service that runs the Andarium Bluetooth HAL")
+    for required in (f"interface aidl {BLUETOOTH_INTERFACE}", "class hal", "user bluetooth", "group bluetooth",
+                     "disabled"):
+        if required not in lines:
+            fail(f"the Bluetooth service must carry '{required}': it starts for a host that offers Bluetooth alone")
+    if "oneshot" in lines or "critical" in lines:
+        fail("the Bluetooth service is neither oneshot nor critical: init restarts it when it exits")
+    service_name = service[0].split()[1]
+    commands = init_commands(script)
+    # The service block is these options and no others: a second class, a seclabel, capabilities or another
+    # user would give the HAL more than the policy and the design allow it.
+    first = next(index for index, command in enumerate(commands) if command[:1] == ["service"])
+    last = next(
+        (index for index in range(first + 1, len(commands)) if commands[index][:1] in (["service"], ["on"], ["import"])),
+        len(commands),
+    )
+    if sorted(tuple(command) for command in commands[first + 1 : last]) != sorted(BLUETOOTH_SERVICE_OPTIONS):
+        fail(
+            f"the Bluetooth service must have exactly the options {[' '.join(option) for option in BLUETOOTH_SERVICE_OPTIONS]}: "
+            f"{[' '.join(command) for command in commands[first + 1 : last]]}"
+        )
+    triggers = [index for index, command in enumerate(commands) if command[:1] == ["on"]]
+    if len(triggers) != 1 or commands[triggers[0]] != BLUETOOTH_BOOT_TRIGGER:
+        fail(f"the Bluetooth init script has no trigger but '{' '.join(BLUETOOTH_BOOT_TRIGGER)}'")
+    if commands[triggers[0] + 1 :] != [["enable", service_name], ["start", service_name]]:
+        fail(f"'{' '.join(BLUETOOTH_BOOT_TRIGGER)}' must enable and start {service_name}, and do nothing else")
+    if not BLUETOOTH_FILE_CONTEXT.search(read_small(archive, infos["VENDOR/etc/selinux/vendor_file_contexts"])):
+        fail("vendor_file_contexts does not give the Bluetooth HAL its hal_bluetooth_default_exec label")
+
+    # The binary is a program: an AArch64 ELF with content, runnable by its mode in the image's own
+    # filesystem configuration (a listing that is too short to be the image's says nothing of it).
+    binary = infos[BLUETOOTH_BINARY]
+    prefix = None if binary.is_dir() or binary.file_size == 0 else read_elf_prefix(archive, binary)
+    if prefix is None:
+        fail(f"{BLUETOOTH_BINARY} is empty or not an ELF file: the HAL would not start")
+    elf_type, machine = struct.unpack_from("<HH", prefix, 16)
+    if elf_type != ET_DYN or machine != android_image.EM_AARCH64:
+        fail(f"{BLUETOOTH_BINARY} is not an AArch64 executable (ET_DYN)")
+    records, listed = filesystem_config(archive, infos)
+    record = records.get(f"vendor/bin/hw/{BLUETOOTH_SERVICE}")
+    if record is None and listed >= FILESYSTEM_CONFIG_COMPLETE:
+        fail(f"the filesystem configuration ({listed} records) has no record of {BLUETOOTH_BINARY}")
+    if record is not None and record[2] != BLUETOOTH_MODE:
+        fail(f"{BLUETOOTH_BINARY} has mode {record[2]:04o} in the filesystem configuration, not {BLUETOOTH_MODE:04o}")
+
+    # No other init file starts, enables or defines the service, or sets what the stack's own platform rc
+    # sets: such a command would start the HAL, or turn a profile on, for a host that did not offer Bluetooth
+    # (or after the early-init action did its work).
+    hal_rc = f"VENDOR/etc/init/{BLUETOOTH_SERVICE}.rc"
+    interface_trigger = ("ctl.start", "ctl.restart", "ctl.interface_start")
+    for name in sorted(infos):
+        if name in (hal_rc, BLUETOOTH_STACK_RC) or infos[name].is_dir() or not name.endswith(".rc"):
+            continue
+        for command in init_commands(read_small(archive, infos[name]).decode("utf-8", errors="replace")):
+            if command[:1] in (["start"], ["enable"], ["restart"]) and service_name in command[1:2]:
+                fail(f"{name} runs '{' '.join(command)}': only the Bluetooth HAL's own boot action starts it")
+            if command[:1] == ["service"] and (
+                command[1:2] == [service_name] or f"/vendor/bin/hw/{BLUETOOTH_SERVICE}" in command[2:3]
+            ):
+                fail(f"{name} defines the Bluetooth HAL's service again: {' '.join(command)}")
+            if command[:1] == ["setprop"] and len(command) >= 3 and (
+                (command[1] in interface_trigger and (service_name in command[2] or BLUETOOTH_INTERFACE in command[2]))
+                or command[1] in BLUETOOTH_STACK_PROPERTIES
+                or command[1].startswith("bluetooth.profile.")
+            ):
+                fail(f"{name} sets {command[1]}: the stack's profiles are set by {BLUETOOTH_STACK_RC} alone")
+
+    # The stack's profile set: a platform rc (init sets any property from it), under the same property.
+    text = read_small(archive, infos[BLUETOOTH_STACK_RC]).decode("utf-8", errors="strict")
+    commands = init_commands(text)
+    if not commands or commands[0] != BLUETOOTH_STACK_TRIGGER:
+        fail(f"{BLUETOOTH_STACK_RC} must be one '{' '.join(BLUETOOTH_STACK_TRIGGER)}' action")
+    properties: dict[str, str] = {}
+    for command in commands[1:]:
+        if len(command) != 3 or command[0] != "setprop" or command[1] in properties:
+            fail(f"{BLUETOOTH_STACK_RC} has a command that is not one setprop of a property once: {command}")
+        properties[command[1]] = command[2]
+    if properties != BLUETOOTH_STACK_PROPERTIES:
+        fail(
+            f"{BLUETOOTH_STACK_RC} must set exactly GATT on, every other profile off and no vendor "
+            f"commands (differs: {sorted(set(properties.items()) ^ set(BLUETOOTH_STACK_PROPERTIES.items()))})"
+        )
+
+    # The features: one directory, two files, each declaring its feature alone.
+    for feature_file, feature in BLUETOOTH_FEATURE_FILES.items():
+        try:
+            root = ET.fromstring(read_small(archive, infos[feature_file]))
+        except ET.ParseError as error:
+            fail(f"cannot parse {feature_file}: {error}")
+        children = list(root)
+        if (
+            root.tag != "permissions"
+            or len(children) != 1
+            or children[0].tag != "feature"
+            or children[0].attrib != {"name": feature}
+            or any(element.tag.rsplit("}", 1)[-1] == "unavailable-feature" for element in root.iter())
+        ):
+            fail(f"{feature_file} is not one <feature name=\"{feature}\"/> in <permissions>")
+    # The Settings pages: one override of the Settings package that enables exactly the pages that need
+    # Bluetooth, read for a host that offers it alone.
+    try:
+        settings_root = ET.fromstring(read_small(archive, infos[BLUETOOTH_SETTINGS_FILE]))
+    except ET.ParseError as error:
+        fail(f"cannot parse {BLUETOOTH_SETTINGS_FILE}: {error}")
+    overrides = list(settings_root)
+    listed = (
+        [(component.attrib, len(component)) for component in overrides[0]]
+        if len(overrides) == 1 and overrides[0].tag == "component-override"
+        else []
+    )
+    if (
+        settings_root.tag != "permissions"
+        or len(overrides) != 1
+        or overrides[0].tag != "component-override"
+        or overrides[0].attrib != {"package": BLUETOOTH_SETTINGS_PACKAGE}
+        or any(component.tag != "component" for component in overrides[0])
+        or any(attrib.keys() != {"class", "enabled"} or attrib["enabled"] != "true" or children
+               for attrib, children in listed)
+        or len(listed) != len(BLUETOOTH_SETTINGS_COMPONENTS)
+        or {attrib["class"] for attrib, _ in listed} != BLUETOOTH_SETTINGS_COMPONENTS
+    ):
+        fail(
+            f"{BLUETOOTH_SETTINGS_FILE} must be one <component-override package=\"{BLUETOOTH_SETTINGS_PACKAGE}\"> "
+            f"in <permissions> that enables exactly {sorted(BLUETOOTH_SETTINGS_COMPONENTS)}"
+        )
+    allowed_in_directory = set(BLUETOOTH_FEATURE_FILES) | {BLUETOOTH_SETTINGS_FILE}
+    for name in sorted(infos):
+        if name.startswith(f"{BLUETOOTH_PERMISSION_DIRECTORY}/") and name not in allowed_in_directory:
+            fail(
+                f"{name} is in {BLUETOOTH_PERMISSION_DIRECTORY}, which holds the two Bluetooth features "
+                "and the Settings component override alone"
+            )
+        # Another file that overrides the Settings package would enable or disable those pages for every
+        # launch: SystemConfig applies a component override from every directory it reads, whatever the flags.
+        other_path = PurePosixPath(name)
+        if (
+            name != BLUETOOTH_SETTINGS_FILE
+            and not infos[name].is_dir()
+            and other_path.suffix == ".xml"
+            and ("permissions" in other_path.parts or "sysconfig" in other_path.parts)
+            and overrides_bluetooth_settings(read_small(archive, infos[name]))
+        ):
+            fail(
+                f"{name} overrides a Settings page that needs Bluetooth: only "
+                f"{BLUETOOTH_SETTINGS_FILE} does, for a host that offers Bluetooth"
+            )
+        # SystemConfig reads etc/sysconfig of every partition with the flags that allow features: a
+        # declaration or an unavailable-feature there would be read for every launch.
+        path = PurePosixPath(name)
+        if infos[name].is_dir() or path.suffix != ".xml" or "sysconfig" not in path.parts:
+            continue
+        raw = read_small(archive, infos[name])
+        try:
+            other = ET.fromstring(raw)
+        except ET.ParseError as error:
+            # SystemConfig applies a feature as soon as its element is read and only logs a later error: a file
+            # that does not parse may still declare one.
+            if BLUETOOTH_FEATURE_DECLARATION.search(raw):
+                fail(f"the sysconfig file {name} does not parse ({error}) and declares a Bluetooth feature")
+            continue
+        if any(
+            element.tag.rsplit("}", 1)[-1] in ("feature", "unavailable-feature")
+            and element.attrib.get("name") in BLUETOOTH_FEATURES
+            for element in other.iter()
+        ):
+            fail(f"a Bluetooth feature is declared or taken away in the sysconfig file {name}")
 
 
 # The host's cameras (overlay/camera; routes p0030 and p0031). The camera device gives the guest V4L2
@@ -3992,6 +4459,27 @@ GAMEPAD_VSOCK_RULE = re.compile(
 GAMEPAD_VSOCK_PERMISSIONS = frozenset({"create", "bind", "listen", "accept", "read", "write", "shutdown"})
 
 
+EDGES_PACKAGE = "android.kernarium.edges"
+EDGES_POWER_SAVE_FILE = "SYSTEM_EXT/etc/sysconfig/power-save-android.kernarium.edges.xml"
+
+
+def check_edges_power_save(archive: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo]) -> None:
+    """The display edges helper is exempt from battery saver, and from nothing else: its sysconfig file holds the one
+    allow-in-power-save entry of its package. SystemConfig reads the partition's sysconfig directory with every flag."""
+    info = infos.get(EDGES_POWER_SAVE_FILE)
+    if info is None or info.is_dir():
+        fail(f"{EDGES_POWER_SAVE_FILE} is missing: battery saver would hold the display edges helper's jobs")
+    try:
+        root = ET.fromstring(read_small(archive, info))
+    except ET.ParseError as error:
+        fail(f"cannot parse {EDGES_POWER_SAVE_FILE}: {error}")
+    if root.tag != "config":
+        fail(f"{EDGES_POWER_SAVE_FILE} has the root element <{root.tag}>, not <config>")
+    entries = [(element.tag, dict(element.attrib)) for element in root]
+    if entries != [("allow-in-power-save", {"package": EDGES_PACKAGE})]:
+        fail(f'{EDGES_POWER_SAVE_FILE} is not one <allow-in-power-save package="{EDGES_PACKAGE}"/>: {entries}')
+
+
 def check_gamepad_relay(archive: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo]) -> None:
     """The init script runs the relay at boot as the user and group that may open /dev/uhid."""
     name, executable = GAMEPAD_SERVICE
@@ -4049,19 +4537,27 @@ def check_default_display_config(archive: zipfile.ZipFile, infos: dict[str, zipf
     if len(maps) != 1 or maps[0].tag != "refreshRateThrottlingMap" or maps[0].get("id") not in (None, "default"):
         fail(f"{DISPLAY_CONFIG_DEFAULT} must hold the one default refreshRateThrottlingMap")
     points = list(maps[0])
-    if len(points) != 1 or points[0].tag != "refreshRateThrottlingPoint":
-        fail(f"{DISPLAY_CONFIG_DEFAULT} must hold one refreshRateThrottlingPoint")
-    point = points[0]
-    refresh_rates = point.find("refreshRateRange")
-    found = (
-        (point.findtext("thermalStatus") or "").strip(),
-        (refresh_rates.findtext("minimum") or "").strip() if refresh_rates is not None else "",
-        (refresh_rates.findtext("maximum") or "").strip() if refresh_rates is not None else "",
-    )
-    if [child.tag for child in point] != ["thermalStatus", "refreshRateRange"] or found != DISPLAY_CONFIG_POINT:
+    if len(points) != len(DISPLAY_CONFIG_POINTS) or any(point.tag != "refreshRateThrottlingPoint" for point in points):
+        fail(f"{DISPLAY_CONFIG_DEFAULT} must hold the {len(DISPLAY_CONFIG_POINTS)} refreshRateThrottlingPoints")
+    found_points = []
+    for point in points:
+        refresh_rates = point.find("refreshRateRange")
+        if [child.tag for child in point] != ["thermalStatus", "refreshRateRange"]:
+            fail(f"{DISPLAY_CONFIG_DEFAULT} holds a point that is not a thermalStatus and a refreshRateRange")
+        # Exactly one minimum and one maximum, in that order, so that no reader of the range can take a
+        # value other than the one checked below.
+        if refresh_rates is None or [child.tag for child in refresh_rates] != ["minimum", "maximum"]:
+            fail(f"{DISPLAY_CONFIG_DEFAULT} holds a refreshRateRange that is not one minimum and one maximum")
+        found = (
+            (point.findtext("thermalStatus") or "").strip(),
+            (refresh_rates.findtext("minimum") or "").strip(),
+            (refresh_rates.findtext("maximum") or "").strip(),
+        )
+        found_points.append(found)
+    if tuple(found_points) != DISPLAY_CONFIG_POINTS:
         fail(
-            f"{DISPLAY_CONFIG_DEFAULT} must hold the severe point with the refresh rate range "
-            f"0 to 30 Hz: {found}"
+            f"{DISPLAY_CONFIG_DEFAULT} must hold the moderate point with the refresh rate range "
+            f"0 to 60 Hz and the severe point with 0 to 30 Hz: {found_points}"
         )
 
 
@@ -4083,6 +4579,14 @@ def check_hardware_features(
         except ET.ParseError as error:
             fail(f"cannot parse hardware permission XML {name}: {error}")
         for element in root.iter():
+            if (
+                element.tag.rsplit("}", 1)[-1] == "unavailable-feature"
+                and element.attrib.get("name") in BLUETOOTH_FEATURES
+            ):
+                fail(
+                    f"{name} takes the Bluetooth feature {element.attrib.get('name')} away: it would "
+                    "cancel the declaration that a host which offers Bluetooth reads"
+                )
             if element.tag.rsplit("}", 1)[-1] != "feature":
                 continue
             feature = element.attrib.get("name")
@@ -4096,6 +4600,12 @@ def check_hardware_features(
                 fail(
                     f"a camera feature is declared outside the camera layouts in {name}: {feature}; "
                     "the host's cameras decide it, through the permission directory of the layout"
+                )
+            if feature in BLUETOOTH_FEATURES and BLUETOOTH_FEATURE_FILES.get(name) != feature:
+                fail(
+                    f"the Bluetooth feature {feature} is declared outside {BLUETOOTH_PERMISSION_DIRECTORY} "
+                    f"in {name}: only a host that offers Bluetooth has an adapter, and SystemConfig reads "
+                    "that directory for such a host alone"
                 )
             if feature == COMPASS_FEATURE and name != COMPASS_FEATURE_FILE:
                 fail(
@@ -4312,6 +4822,8 @@ def check_kernel_policy(
             for name in SEAPP_CONTEXT_FILES
             if name in infos
         ),
+        read_small(archive, infos["SYSTEM_EXT/etc/selinux/system_ext_file_contexts"]),
+        build_variant,
     )
 
 
@@ -4623,6 +5135,15 @@ def check_reclaim_boot_apps(rc_payload: str, script: bytes) -> None:
                 f"{executable} contains '{token}': it may only kill the cached processes of "
                 "the reviewed list, which keeps alarms, jobs and bindings"
             )
+    kills = code.count(RECLAIM_KILL)
+    if kills != 1:
+        fail(f"{executable} holds the reviewed kill {kills} times, not once")
+    other = RECLAIM_OTHER_KILL.search(code.replace(RECLAIM_KILL, "").replace(RECLAIM_SETTLE, ""))
+    if other is not None:
+        fail(
+            f"{executable} contains '{other.group(0)}': it may only kill the cached processes of "
+            "the reviewed list, with the one reviewed command"
+        )
     listed = RECLAIM_LIST.search(text)
     if listed is None:
         fail(f"{executable} has no reclaim_list block")
@@ -4636,6 +5157,9 @@ def check_reclaim_boot_apps(rc_payload: str, script: bytes) -> None:
             f"{executable} lists {entries}, not the reviewed packages {RECLAIM_APPS}: "
             "a change to the list is a reviewed change to this verifier too"
         )
+    assignments = len(RECLAIM_LIST_ASSIGNMENT.findall(code))
+    if assignments != 1:
+        fail(f"{executable} assigns reclaim_list {assignments} times, not once: the list is the reviewed block")
 
 
 def check_reclaim_boot_apps_policy(system_ext_policy: bytes, system_ext_file_contexts: bytes) -> None:
@@ -4872,6 +5396,36 @@ def check_oldapp_switch(wrapper: bytes, jar: bytes, packaged: set[str]) -> None:
 
 def check_apps_command(wrapper: bytes, jar: bytes, packaged: set[str]) -> None:
     check_shell_java_tool(wrapper, jar, packaged, APPS_COMMAND, APPS_JAR, APPS_CLASS, APPS_WRAPPER_REQUIRED)
+
+
+def filesystem_config_modes(config: str, path: str) -> list[int]:
+    """The modes that a target-files filesystem config gives {path} (as installed, with no leading slash): one for each of
+    its lines `path uid gid mode [capabilities=...]` that names it."""
+    modes = []
+    for line in config.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[0] == path:
+            try:
+                modes.append(int(fields[3], 8))
+            except ValueError:
+                fail(f"{SYSTEM_EXT_FILESYSTEM_CONFIG} gives {path} the mode {fields[3]}, which is not octal")
+    return modes
+
+
+def check_media_command(wrapper: bytes, jar: bytes, packaged: set[str], config: str) -> None:
+    """The media reader's wrapper and jar (see check_shell_java_tool), and the wrapper's mode in the image: the adb
+    shell user is neither the owner nor in the group of a file in system_ext, so it can start the command only if
+    everyone may read and run it, and the image takes that mode from the partition's filesystem config ({config},
+    its text), where the build gives an installed command 755 whatever the staged file's mode is."""
+    check_shell_java_tool(wrapper, jar, packaged, MEDIA_COMMAND, MEDIA_JAR, MEDIA_CLASS, MEDIA_WRAPPER_REQUIRED)
+    modes = filesystem_config_modes(config, MEDIA_FILESYSTEM_PATH)
+    if not modes:
+        fail(f"{SYSTEM_EXT_FILESYSTEM_CONFIG} has no line for {MEDIA_FILESYSTEM_PATH}: the adb shell user could not run it")
+    for mode in modes:
+        permissions = stat.S_IMODE(mode)
+        if permissions & 0o005 != 0o005:
+            fail(f"/system_ext/bin/{MEDIA_COMMAND} is mode {permissions:o} in {SYSTEM_EXT_FILESYSTEM_CONFIG}: "
+                 "the adb shell user could not run it")
 
 
 def check_shell_java_tool(
@@ -5373,6 +5927,13 @@ def check_shell_density_property_audit(policies: tuple[bytes, ...]) -> None:
     )
 
 
+def property_match_is_exact(fields: list[str]) -> bool:
+    """Whether the fields of a property contexts line make it an exact entry. Android reads the match operation
+    from the third field alone (libpropertyinfoserializer, ParsePropertyInfoLine): a later field that reads exact
+    is a type, and the entry is a prefix."""
+    return len(fields) >= 3 and fields[2] == "exact"
+
+
 def property_label(name: str, contexts: list[str]) -> str | None:
     """The SELinux type that property_contexts give a property: an exact entry, else the longest prefix."""
     best: tuple[int, str] | None = None
@@ -5383,12 +5944,21 @@ def property_label(name: str, contexts: list[str]) -> str | None:
         label = fields[1].split(":")[2] if fields[1].count(":") >= 3 else None
         if label is None:
             continue
-        if "exact" in fields[2:]:
+        if property_match_is_exact(fields):
             if fields[0] == name:
                 return label
         elif name.startswith(fields[0]) and (best is None or len(fields[0]) > best[0]):
             best = (len(fields[0]), label)
     return best[1] if best else None
+
+
+def property_entry_is_exact(name: str, contexts: list[str]) -> bool:
+    """Whether the property contexts have an entry for exactly this name that is marked exact: without the marker
+    the entry is a prefix and labels every longer name too."""
+    return any(
+        fields[:1] == [name] and property_match_is_exact(fields)
+        for fields in (line.split() for line in contexts if not line.lstrip().startswith("#"))
+    )
 
 
 @functools.lru_cache(maxsize=16)
@@ -5509,22 +6079,121 @@ def cil_allows_file_read(policies: tuple[bytes, ...], domain: str, label: str) -
     )
 
 
-# The text message service listens on a vsock port itself, in a domain of its own: KernariumSms
+# The text message service runs only while messages are in flight, in a domain of its own: KernariumSms
 # (overlay/sms) in kernarium_sms with its data in kernarium_sms_data_file (overlay/sepolicy/system_ext/
-# private/kernarium_sms.te and seapp_contexts). It reads a request only from the host's CID, so what
-# keeps an adb shell or an installed application from causing a delivery is that none of them can
-# make a vsock socket or listen on one, and that none can reach the service's record or sockets.
+# private/kernarium_sms.te and seapp_contexts). A small native holder (overlay/sms/listener, domain
+# kernarium_sms_listener) keeps vsock port 5560 from boot and never reads it; when a connection waits it starts
+# the service through a waker (kernarium_sms_wake) and passes it the listening socket over its own unix socket.
+# The service reads a request only from the host's CID, so what keeps an adb shell or an installed application
+# from causing a delivery is that none of them can make a vsock socket or listen on one, and that none can reach
+# the holder's sockets, the service's record or the handoff.
 SMS_DOMAIN = "kernarium_sms"
 SMS_DATA_TYPE = "kernarium_sms_data_file"
 SMS_PACKAGE = "android.kernarium.sms"
 SMS_SERVICES = frozenset({"activity_service", "package_service", "role_service"})
+SMS_LISTENER = "kernarium_sms_listener"
+SMS_WAKE = "kernarium_sms_wake"
+SMS_SOCKET_TYPE = "kernarium_sms_socket"
+SMS_APK = "SYSTEM_EXT/app/KernariumSms/KernariumSms.apk"
+SMS_INIT_RC = "SYSTEM_EXT/etc/init/kernarium_sms_listener.rc"
+SMS_WAKE_SCRIPT = "SYSTEM_EXT/bin/kernarium_sms_wake.sh"
+SMS_SOCKET_PATH = "/dev/socket/kernarium_sms"
+# The init services of the one script: the holder starts with its class and the waker only through its control
+# property. The options are the whole list. The holder's group is nobody: init leaves the group at root when the
+# service names none.
+SMS_INIT_SERVICES = {
+    SMS_LISTENER: ("/system_ext/bin/kernarium_sms_listener",
+                   ("class main", "user nobody", "group nobody", "socket kernarium_sms stream 0660 system system")),
+    SMS_WAKE: ("/system_ext/bin/kernarium_sms_wake.sh", ("user system", "group system", "oneshot", "disabled")),
+}
+# What the build's <uses-sdk> may carry in the text message application's manifest: SDK levels.
+SMS_USES_SDK_ATTRIBUTES = frozenset({"minSdkVersion", "targetSdkVersion", "maxSdkVersion"})
+SMS_WAKE_COMMAND = "exec cmd activity start-service --user 0 -n android.kernarium.sms/.HostService >/dev/null 2>&1"
+# The property the holder sets to start the waker, and the type that keeps every other domain from setting it.
+SMS_WAKE_PROPERTY = "ctl.start$kernarium_sms_wake"
+SMS_WAKE_PROPERTY_TYPE = "ctl_kernarium_sms_wake_prop"
+# The type that labels the other control keys of both services, which only init may set.
+SMS_LOCKED_PROPERTY_TYPE = "ctl_kernarium_sms_locked_prop"
+# The control messages init accepts for a service (its control message table; the interface_ forms look a service up
+# by an interface name, which neither service declares). init authorises a request through the property key
+# ctl.<message>$<service>; for start, stop and restart it checks the legacy key ctl.<service> first and acts when
+# the requester may set either.
+SMS_CONTROL_MESSAGES = ("start", "stop", "restart", "sigstop_on", "sigstop_off", "oneshot_on", "oneshot_off")
+SMS_LEGACY_CONTROL_MESSAGES = frozenset({"start", "stop", "restart"})
+# The keys of both init services that the product's own property contexts label, each with an exact entry: the
+# legacy key of each service and the oneshot keys, which the platform leaves to the default label, and the one key
+# the holder sets.
+SMS_CONTROL_OWN_KEYS = tuple(
+    [f"ctl.{service}" for service in (SMS_LISTENER, SMS_WAKE)]
+    + [f"ctl.oneshot_{state}${service}" for service in (SMS_LISTENER, SMS_WAKE) for state in ("on", "off")]
+    + [SMS_WAKE_PROPERTY]
+)
+# The holder and the waker are plain daemons: they hold no right in these classes, whatever attribute or set
+# expression grants it, and the platform grants none of them to every domain.
+SMS_DAEMON_NO_GRANT_CLASSES = frozenset({
+    "capability", "capability2", "blk_file", "tcp_socket", "udp_socket", "rawip_socket", "packet_socket",
+    "netlink_socket", "netlink_route_socket", "hwservice_manager", "vndservice_manager",
+})
+# What the platform grants every domain in the binder family and the holder and the waker therefore hold in effect
+# (the rules over the attribute domain with its few exclusions): a binder call permission to system_server and the
+# lookup of binder_stats_consumer_service. The holder's rights in these classes are these and no more (and on the
+# binder device nodes, SMS_BINDER_DEVICES): it never opens a binder device, and without the call permission to the
+# service manager, which no domain-wide rule gives, it can obtain no handle to call. The waker is the framework's
+# client for one call: it also finds the activity manager, and its own binder rules are the service manager's and
+# system_server's (SMS_WAKE_BINDER_RIGHTS). A platform update that adds a grant fails the image build here until
+# someone has looked at it.
+SMS_PLATFORM_DOMAIN_GRANTS: dict[str, dict[str, frozenset[str]]] = {
+    "binder": {"system_server": frozenset({"call"})},
+    "service_manager": {"binder_stats_consumer_service": frozenset({"find"})},
+}
+SMS_WAKE_REVIEWED_LOOKUPS = {"activity_service": frozenset({"find"}), **SMS_PLATFORM_DOMAIN_GRANTS["service_manager"]}
+# The waker's binder rights in effect: it calls the service manager to find the activity manager and the activity
+# manager to start the service, and the replies and the calls transfer. They are its own rules (the platform's
+# call permission to system_server is among them), and no other target or permission is accepted.
+SMS_WAKE_BINDER_RIGHTS: dict[str, frozenset[str]] = {
+    "servicemanager": frozenset({"call", "transfer"}),
+    "system_server": frozenset({"call", "transfer"}),
+}
+# What the platform grants every domain on the binder device nodes, which the holder and the waker hold in effect
+# (the rules over the attribute domain), and the vendor binder device, which is no one's but the vendor's. A platform
+# update that adds a right fails the image build here until someone has looked at it.
+SMS_BINDER_DEVICE_RIGHTS = frozenset({
+    "append", "getattr", "ioctl", "lock", "map", "open", "read", "watch", "watch_reads", "write",
+})
+SMS_BINDER_DEVICES: dict[str, frozenset[str]] = {
+    "binder_device": SMS_BINDER_DEVICE_RIGHTS,
+    "hwbinder_device": SMS_BINDER_DEVICE_RIGHTS,
+    "vndbinder_device": frozenset(),
+}
+# A debuggable build's platform policy lets every domain call and transfer through binder to the root shell (su): the
+# holder and the waker hold exactly that pair on it there, and none in a user build.
+SMS_DEBUGGABLE_SU_BINDER_RIGHTS = frozenset({"call", "transfer"})
+# What the service holds on the holder's vsock sockets: it accepts, and reads and writes the connections that
+# inherit the holder's label, and shuts them down.
+SMS_SERVICE_VSOCK_PERMISSIONS = frozenset({"accept", "read", "write", "shutdown", "getattr", "getopt"})
+# What the holder holds on its own: it makes the socket, binds it and listens, and never accepts, reads, writes,
+# shuts down or connects.
+SMS_HOLDER_VSOCK_PERMISSIONS = frozenset({"create", "bind", "listen", "getattr", "getopt", "setopt"})
+# The holder is not the framework's client and owns no file: what it may not hold of its own, whatever the
+# platform's grants through the attributes it carries.
+SMS_HOLDER_FORBIDDEN_CLASSES = frozenset({
+    "binder", "service_manager", "hwservice_manager", "vndservice_manager", "capability", "capability2", "dir",
+    "lnk_file", "blk_file", "chr_file", "fifo_file", "tcp_socket", "udp_socket", "rawip_socket", "packet_socket",
+    "netlink_socket", "netlink_route_socket",
+})
+# The platform grants of fd use over (nearly) every domain: the crash and trace daemons (crash_dump, tombstoned,
+# heapprofd, traced_perf) and mediaprovider_app. They reach the holder as they reach every other domain. A
+# platform update that adds one fails the image build here until someone has looked at it.
+SMS_PLATFORM_FD_USERS = frozenset({"crash_dump", "heapprofd", "mediaprovider_app", "tombstoned", "traced_perf"})
+CIL_TYPE_TRANSITION_RULE = re.compile(rb"^\(typetransition (\S+) (\S+) process (\S+)\)$", re.MULTILINE)
 # The types the platform's policy lets create, bind or listen on a vsock socket, platform version suffixes
 # removed (adbd and its compatibility type adbd_<version> are one). A platform update that adds a
 # listener fails the image build here until someone has looked at it.
 VSOCK_SOCKET_TYPES = frozenset({
     "adbd", "adbd_tradeinmode", "aisealhostservice", "aisealhostservice_virtualizationmanager", "compos_fd_server",
     "compos_verify_virtualizationmanager", "composd_virtualizationmanager", "early_virtmgr_vendor",
-    "hal_camera_default", "hal_graphics_composer_default", "hal_light_cuttlefish", "hal_sensors_default",
+    "hal_bluetooth_default", "hal_camera_default", "hal_graphics_composer_default", "hal_light_cuttlefish",
+    "hal_sensors_default",
     "hal_thermal_default", "hal_vibrator_default", "kernarium_gamepad", "libcuttlefish_rild",
     "platform_app_all_virtualizationmanager", "priv_app_all_virtualizationmanager", "shell_virtualizationmanager",
     "socket_vsock_proxy", "storageproxyd_system", "tombstone_transmit", "traced",
@@ -5693,6 +6362,202 @@ def seapp_context_for(entries: list[dict[str, str]], user: str, seinfo: str, nam
     return best[2] if best else None
 
 
+def check_sms_holder_policy(contexts: list[str], policies: tuple[bytes, ...], sets: "CilSets",
+                            rules_of: Callable[[str], list["SmsRule"]], file_contexts: bytes,
+                            build_variant: str) -> None:
+    """The holder of port 5560 and the waker are the plain daemons that init starts, and the handoff between
+    the holder and the service is the service's alone."""
+    for domain, path in ((SMS_LISTENER, SMS_INIT_SERVICES[SMS_LISTENER][0]), (SMS_WAKE, SMS_INIT_SERVICES[SMS_WAKE][0])):
+        if file_context_label(file_contexts, path) != f"u:object_r:{domain}_exec:s0":
+            fail(f"system_ext file contexts do not label {path} as {domain}_exec")
+        transitions = {
+            (CIL_PLATFORM_VERSION_SUFFIX.sub("", match.group(1).decode()),
+             CIL_PLATFORM_VERSION_SUFFIX.sub("", match.group(2).decode()))
+            for policy in policies
+            for match in CIL_TYPE_TRANSITION_RULE.finditer(policy)
+            if CIL_PLATFORM_VERSION_SUFFIX.sub("", match.group(3).decode()) == domain
+        }
+        if transitions != {("init", f"{domain}_exec")}:
+            fail(f"{domain} is entered by {sorted(transitions)}, not only by init through {domain}_exec")
+        for rule in rules_of("process"):
+            if rule.targets is not None and domain in rule.targets and "transition" in rule.permissions \
+                    and rule.sources - {"init"}:
+                fail(f"{sorted(rule.sources - {'init'})} may transition into {domain}: only init does")
+    if file_context_label(file_contexts, SMS_SOCKET_PATH) != f"u:object_r:{SMS_SOCKET_TYPE}:s0":
+        fail(f"system_ext file contexts do not label {SMS_SOCKET_PATH} as {SMS_SOCKET_TYPE}")
+
+    # The holder: no framework client, no file, no other socket of its own.
+    classes: set[str] = set()
+    for object_class in sorted(SMS_HOLDER_FORBIDDEN_CLASSES):
+        for rule in rules_of(object_class):
+            if rule.source == SMS_LISTENER.encode():
+                classes.add(object_class)
+    if classes:
+        fail(f"{SMS_LISTENER} holds rights of {sorted(classes)} classes: it is not the framework's client and owns "
+             "no file")
+
+    # The waker finds the activity manager and nothing else.
+    found = set()
+    for rule in rules_of("service_manager"):
+        if rule.source == SMS_WAKE.encode() and rule.targets is not None and "find" in rule.permissions:
+            found |= rule.targets
+    if "activity_service" not in found:
+        fail(f"{SMS_WAKE} may not find activity_service: it could not start the service")
+    if found != {"activity_service"}:
+        fail(f"{SMS_WAKE} may find {sorted(found)}; it needs only ['activity_service']")
+
+    # In effect, whatever attribute grants it: what each of the two holds in the classes that reach the framework or
+    # the network. The rules above judge the rules that name them; these judge every rule that stands for them,
+    # among them the platform's grants to every domain.
+    def held(domain: str, object_class: str) -> dict[str, set[str]]:
+        rights: dict[str, set[str]] = {}
+        for rule in rules_of(object_class):
+            if domain in rule.sources:
+                for target in (rule.targets if rule.targets is not None else {domain}):
+                    rights.setdefault(target, set()).update(rule.permissions)
+        return rights
+
+    for domain, reviewed in ((SMS_LISTENER, SMS_PLATFORM_DOMAIN_GRANTS),
+                             (SMS_WAKE, {"service_manager": SMS_WAKE_REVIEWED_LOOKUPS, "binder": SMS_WAKE_BINDER_RIGHTS})):
+        if build_variant != "user":
+            reviewed = {**reviewed, "binder": {**reviewed.get("binder", {}), "su": SMS_DEBUGGABLE_SU_BINDER_RIGHTS}}
+        for object_class in sorted(SMS_DAEMON_NO_GRANT_CLASSES):
+            rights = held(domain, object_class)
+            if rights:
+                fail(f"{domain} holds rights of the {object_class} class in effect ({sorted(rights)}): it is a plain "
+                     "daemon, and no attribute or set expression may give it any")
+        devices = held(domain, "chr_file")
+        if "vndbinder_device" in devices:
+            fail(f"{domain} may use the vendor binder device in effect: it is a plain daemon")
+        for device, accepted_rights in SMS_BINDER_DEVICES.items():
+            extra = devices.get(device, set()) - accepted_rights
+            if extra:
+                fail(f"{domain} holds {sorted(extra)} on {device} of the chr_file class in effect: only the "
+                     f"platform's grants to every domain ({sorted(accepted_rights)}) are accepted")
+        for object_class, accepted in reviewed.items():
+            for target, permissions in sorted(held(domain, object_class).items()):
+                extra = permissions - accepted.get(target, frozenset())
+                if extra:
+                    fail(f"{domain} holds {sorted(extra)} on {target} of the {object_class} class in effect: only "
+                         f"the platform's grants to every domain ({sorted(accepted)}) are accepted"
+                         + (", and the lookup of the activity manager" if domain == SMS_WAKE else ""))
+        if build_variant != "user":
+            su_rights = held(domain, "binder").get("su", set())
+            if su_rights != SMS_DEBUGGABLE_SU_BINDER_RIGHTS:
+                fail(f"{domain} holds {sorted(su_rights)} on su of the binder class in effect in a {build_variant} "
+                     f"build: the platform gives every domain {sorted(SMS_DEBUGGABLE_SU_BINDER_RIGHTS)} there")
+
+    # The handoff socket: init makes it and binds it and does not listen on it, so the holder listens and accepts on it
+    # itself (a socket that is only bound polls as hung up and takes no connection).
+    own: set[str] = set()
+    for rule in rules_of("unix_stream_socket"):
+        if SMS_LISTENER in rule.sources and (rule.targets is None or SMS_LISTENER in rule.targets):
+            own |= rule.permissions
+    if {"accept", "listen"} - own:
+        fail(f"{SMS_LISTENER} may not {sorted({'accept', 'listen'} - own)} on its own unix socket: init binds the "
+             "handoff socket and does not listen on it, so the holder could not take the service's connection")
+
+    # The handoff: the service alone connects to the holder's unix socket, writes its file and takes the descriptor.
+    for rule in rules_of("unix_stream_socket"):
+        if rule.targets is not None and SMS_LISTENER in rule.targets and "connectto" in rule.permissions \
+                and rule.sources - {SMS_DOMAIN}:
+            fail(f"{sorted(rule.sources - {SMS_DOMAIN})} may connect to the socket of {SMS_LISTENER}: only "
+                 f"{SMS_DOMAIN} does")
+    if not any(rule.targets is not None and SMS_LISTENER in rule.targets and "connectto" in rule.permissions
+               and SMS_DOMAIN in rule.sources for rule in rules_of("unix_stream_socket")):
+        fail(f"{SMS_DOMAIN} may not connect to the socket of {SMS_LISTENER}: it could not take the port")
+    writers: set[str] = set()
+    for rule in rules_of("sock_file"):
+        if rule.targets is not None and SMS_SOCKET_TYPE in rule.targets and rule.permissions & {"write", "append"}:
+            writers |= rule.sources
+    if SMS_DOMAIN not in writers:
+        fail(f"{SMS_DOMAIN} may not write {SMS_SOCKET_TYPE}: it could not connect to the holder's socket")
+    if writers != {SMS_DOMAIN}:
+        fail(f"{sorted(writers - {SMS_DOMAIN})} may write {SMS_SOCKET_TYPE}: only {SMS_DOMAIN} does")
+    users: set[str] = set()
+    for rule in rules_of("fd"):
+        if rule.targets is not None and SMS_LISTENER in rule.targets and "use" in rule.permissions:
+            users |= rule.sources
+    if SMS_DOMAIN not in users:
+        fail(f"{SMS_DOMAIN} may not use the listening descriptor of {SMS_LISTENER}: it could not take the port")
+    if users - {SMS_DOMAIN} - SMS_PLATFORM_FD_USERS:
+        fail(f"{sorted(users - {SMS_DOMAIN} - SMS_PLATFORM_FD_USERS)} may use the descriptors of {SMS_LISTENER}")
+
+    # The control property that starts the waker is the holder's to set, and init's (the platform lets init set every property).
+    label = property_label(SMS_WAKE_PROPERTY, contexts)
+    if label != SMS_WAKE_PROPERTY_TYPE:
+        fail(f"the property contexts label {SMS_WAKE_PROPERTY} {label}, not {SMS_WAKE_PROPERTY_TYPE}")
+    setters: set[str] = set()
+    for policy in policies:
+        for source, target, _object_class, permissions in cil_rules(policy, CIL_PROPERTY_SET_RULE):
+            if b"set" in permissions and label in sets.members(cil_type_name(target)):
+                setters |= sets.members(cil_type_name(source))
+    if SMS_LISTENER not in setters:
+        fail(f"{SMS_LISTENER} may not set {SMS_WAKE_PROPERTY}, labelled {label}: it could not start the waker")
+    # init owns the property service, and the platform lets it set every property type (allow init property_type).
+    if setters - {SMS_LISTENER, "init"}:
+        fail(f"{sorted(setters - {SMS_LISTENER, 'init'})} may set {SMS_WAKE_PROPERTY}, labelled {label}: only "
+             f"{SMS_LISTENER} does, and init, which owns the property service")
+    check_sms_control_properties(contexts, policies, sets)
+
+
+def check_sms_control_properties(contexts: list[str], policies: tuple[bytes, ...], sets: "CilSets") -> None:
+    """Only init controls the holder and the waker, and the holder starts the waker: of every control message init
+    accepts for either service, the domains that may set the property keys that authorise it are init, and for
+    starting the waker the holder as well. init checks the legacy ctl.<service> key first for start, stop and
+    restart, and the property ctl.<message>$<service> for every message, and acts when the requester may set
+    either; a key without an entry of its own gets the platform's label, and ctl.<service> is ctl_default_prop,
+    which system_app and others may set."""
+    for key in SMS_CONTROL_OWN_KEYS:
+        if not property_entry_is_exact(key, contexts):
+            fail(f"the property contexts have no exact entry for {key}: the platform's label would decide who may "
+                 "control the text message services")
+
+    def setters_of(label: str) -> set[str]:
+        found: set[str] = set()
+        for policy in policies:
+            for source, target, _object_class, permissions in cil_rules(policy, CIL_PROPERTY_SET_RULE):
+                if b"set" in permissions and label in sets.members(cil_type_name(target)):
+                    found |= sets.members(cil_type_name(source))
+        return found
+
+    for service in (SMS_LISTENER, SMS_WAKE):
+        for message in SMS_CONTROL_MESSAGES:
+            keys = ([f"ctl.{service}"] if message in SMS_LEGACY_CONTROL_MESSAGES else []) + [f"ctl.{message}${service}"]
+            allowed = {SMS_LISTENER, "init"} if (service, message) == (SMS_WAKE, "start") else {"init"}
+            for key in keys:
+                label = property_label(key, contexts) or "default_prop"
+                extra = setters_of(label) - allowed
+                if extra:
+                    fail(f"{sorted(extra)} may {message} {service} through {key}, labelled {label}: only "
+                         f"{sorted(allowed)} may")
+
+    # The holder's start of the waker is denied on the legacy key, which init checks first, and allowed on the
+    # qualified one. The denial is the meant one and is silenced, or every wake logs an avc denial: the platform
+    # silences only its own services' control types. The one rule that does it names the holder and the locked type
+    # exactly, and no other property_service dontaudit of the product's policies reaches the holder (a rule over an
+    # attribute would hide every denied property write of it); the platform's own, the first policy's, are its
+    # control types for every domain.
+    legacy = property_label(f"ctl.{SMS_WAKE}", contexts) or "default_prop"
+    silenced = False
+    for index, policy in enumerate(policies):
+        for source, target, object_class, permissions in cil_rules(policy, CIL_DONTAUDIT_RULE):
+            if index == 0 or object_class != b"property_service" or SMS_LISTENER not in sets.members(cil_type_name(source)):
+                continue
+            if (source.decode(), target.decode(), set(permissions)) != (SMS_LISTENER, SMS_LOCKED_PROPERTY_TYPE, {b"set"}):
+                fail(f"policy silences a property_service denial of {SMS_LISTENER} beyond its start of the waker: "
+                     f"(dontaudit {source.decode()} {target.decode()} (property_service ({b' '.join(permissions).decode()}))) "
+                     f"may be only (dontaudit {SMS_LISTENER} {SMS_LOCKED_PROPERTY_TYPE} (property_service (set)))")
+            silenced = True
+    if not silenced or legacy != SMS_LOCKED_PROPERTY_TYPE:
+        fail(
+            f"policy does not silence the denial of {SMS_LISTENER} setting the legacy key ctl.{SMS_WAKE}, labelled "
+            f"{legacy}, which init checks before the qualified key that allows the start: it needs "
+            f"(dontaudit {SMS_LISTENER} {SMS_LOCKED_PROPERTY_TYPE} (property_service (set))) "
+            "(overlay/sepolicy/system_ext/private/kernarium_sms_listener.te)"
+        )
+
+
 class SmsRule(NamedTuple):
     """An allow rule as the text-message check reads it: the types its source and target stand for (a target of
     None is the rule's own domain), its permissions, the source and target as the policy writes them, and
@@ -5706,14 +6571,19 @@ class SmsRule(NamedTuple):
     from_platform: bool
 
 
-def check_sms_policy(contexts: list[str], policies: tuple[bytes, ...], seapp_contexts: str) -> None:
+def check_sms_policy(contexts: list[str], policies: tuple[bytes, ...], seapp_contexts: str,
+                     file_contexts: bytes, build_variant: str) -> None:
     """Only the host can cause a text message to be delivered: of the types that may create, bind or listen
-    on a vsock socket exactly the reviewed ones and the service's may, whatever attribute grants it; nothing
-    else holds the service's sockets or its data, except the platform's own getattr for dumpstate
-    (SMS_PLATFORM_VSOCK_GRANT); the service holds nothing beyond what every ordinary application domain holds
-    (SMS_ORDINARY_APP_DOMAINS) and the reviewed list (it finds only the services it needs); its
-    package selects its domain and no other package does; and the shell cannot move adbd's own listener.
-    Every grant counts, through attributes and set expressions. The first policy is the platform's."""
+    on a vsock socket exactly the reviewed ones and the holder of port 5560 may, whatever attribute grants it;
+    nothing else holds the holder's sockets or the service's data, except the platform's own getattr for
+    dumpstate (SMS_PLATFORM_VSOCK_GRANT), and the service holds only accept, read, write and shutdown on the
+    sockets of the holder, none on its own, and nothing beyond what every ordinary application domain holds
+    (SMS_ORDINARY_APP_DOMAINS) and the reviewed list (it finds only the services it needs); the holder never
+    accepts, reads, writes or connects a vsock socket and is not the framework's client; init alone enters the
+    holder's and the waker's domains, the handoff socket is the service's alone to connect to, and the control
+    property that starts the waker is set by the holder and by init only; the package selects the service's domain and
+    no other package does; and the shell cannot move adbd's own listener. Every grant counts, through
+    attributes and set expressions. The first policy is the platform's."""
     sets = CilSets(policies)
     if not sets.members("appdomain") or not sets.members("coredomain"):
         fail("the policy lists no type for appdomain or coredomain: the check could not tell who runs applications")
@@ -5745,14 +6615,14 @@ def check_sms_policy(contexts: list[str], policies: tuple[bytes, ...], seapp_con
         return found
 
     creators = holders({"create", "bind", "listen"})
-    reviewed = VSOCK_SOCKET_TYPES | {SMS_DOMAIN}
+    reviewed = VSOCK_SOCKET_TYPES | {SMS_LISTENER}
     if creators != reviewed:
         fail(
             "the types that may create, bind or listen on a vsock socket are not the reviewed ones "
             f"(unreviewed: {sorted(creators - reviewed)}; reviewed and missing: {sorted(reviewed - creators)})"
         )
     listeners = holders({"listen"})
-    reviewed_listeners = (VSOCK_SOCKET_TYPES - VSOCK_TYPES_WITHOUT_LISTEN) | {SMS_DOMAIN}
+    reviewed_listeners = (VSOCK_SOCKET_TYPES - VSOCK_TYPES_WITHOUT_LISTEN) | {SMS_LISTENER}
     if listeners != reviewed_listeners:
         fail(
             "the types that may listen on a vsock socket are not the reviewed ones "
@@ -5762,6 +6632,11 @@ def check_sms_policy(contexts: list[str], policies: tuple[bytes, ...], seapp_con
     shut_out = {"shell", "system_app", "platform_app", "priv_app"} | set(sets.members("untrusted_app_all"))
     if creators & shut_out:
         fail(f"{sorted(creators & shut_out)} may create, bind or listen on a vsock socket")
+
+    # An application domain inherits the platform's grants to every one of them, among them vsock rights: the
+    # holder and the waker are plain daemons.
+    if SMS_LISTENER in sets.members("appdomain") or SMS_WAKE in sets.members("appdomain"):
+        fail(f"{SMS_LISTENER} and {SMS_WAKE} are plain daemons: neither is an application domain")
 
     exact = CilSets(policies, exact=True)
 
@@ -5775,23 +6650,63 @@ def check_sms_policy(contexts: list[str], policies: tuple[bytes, ...], seapp_con
             rule.from_platform and exact.members(rule.source.decode()) >= SMS_ORDINARY_APP_DOMAINS | {SMS_DOMAIN}
         )
 
-    # The service's sockets: nothing but the service holds a permission on them (the platform's grant to
-    # dumpstate apart), and what the service holds on the sockets of other types is only what every ordinary
-    # application domain holds.
+    # The holder's sockets: nothing but the holder and the service holds a permission on them (the platform's
+    # grant to dumpstate apart), the service only what it needs to accept from the descriptor it is given, the
+    # holder only what makes and binds the socket. The service owns no vsock socket, so nothing holds a
+    # permission on one of its own either, and what it holds on the sockets of other types is only what every
+    # ordinary application domain holds.
     for rule in vsock:
         if rule.from_platform and (rule.source, rule.target, rule.permissions) == SMS_PLATFORM_VSOCK_GRANT:
             continue
         if rule.targets is not None and SMS_DOMAIN in rule.targets and rule.sources - {SMS_DOMAIN}:
             fail(f"{sorted(rule.sources - {SMS_DOMAIN})} hold {sorted(rule.permissions)} on a vsock socket of "
                  f"{SMS_DOMAIN}")
-        if rule.targets is not None and rule.targets - {SMS_DOMAIN} and specific(rule):
+        if rule.targets is not None and rule.targets - {SMS_DOMAIN, SMS_LISTENER} and specific(rule):
             fail(f"{SMS_DOMAIN} holds {sorted(rule.permissions)} on the vsock sockets of "
-                 f"{sorted(rule.targets - {SMS_DOMAIN})}: only what every ordinary application domain holds is allowed")
+                 f"{sorted(rule.targets - {SMS_DOMAIN, SMS_LISTENER})}: only what every ordinary application domain "
+                 "holds is allowed")
+        if SMS_DOMAIN in rule.sources and (rule.targets is None or rule.targets == {SMS_DOMAIN}) and specific(rule):
+            fail(f"{SMS_DOMAIN} holds {sorted(rule.permissions)} on its own vsock sockets: it makes none, it accepts "
+                 f"from the descriptor that {SMS_LISTENER} passes it")
+        if rule.targets is not None and SMS_LISTENER in rule.targets:
+            if rule.sources - {SMS_LISTENER, SMS_DOMAIN}:
+                fail(f"{sorted(rule.sources - {SMS_LISTENER, SMS_DOMAIN})} hold {sorted(rule.permissions)} on a vsock "
+                     f"socket of {SMS_LISTENER}")
+            if SMS_DOMAIN in rule.sources and rule.permissions - SMS_SERVICE_VSOCK_PERMISSIONS:
+                fail(f"{SMS_DOMAIN} holds {sorted(rule.permissions - SMS_SERVICE_VSOCK_PERMISSIONS)} on the vsock "
+                     f"sockets of {SMS_LISTENER}: only {sorted(SMS_SERVICE_VSOCK_PERMISSIONS)} are allowed")
+        if SMS_LISTENER in rule.sources:
+            if rule.targets is not None and rule.targets != {SMS_LISTENER}:
+                fail(f"{SMS_LISTENER} holds {sorted(rule.permissions)} on the vsock sockets of "
+                     f"{sorted(rule.targets - {SMS_LISTENER})}: it connects to none")
+            if rule.permissions - SMS_HOLDER_VSOCK_PERMISSIONS:
+                fail(f"{SMS_LISTENER} holds {sorted(rule.permissions - SMS_HOLDER_VSOCK_PERMISSIONS)} on its vsock "
+                     "sockets: it never accepts, reads, writes, shuts down or connects")
+        if rule.source == SMS_WAKE.encode():
+            fail(f"{SMS_WAKE} holds {sorted(rule.permissions)} on a vsock socket: the waker touches none")
 
-    attributes = cil_types_and_attributes(policies, SMS_DOMAIN)
     for attribute in ("coredomain", "appdomain", "unconstrained_vsock_violators"):
-        if attribute not in attributes:
+        if SMS_DOMAIN not in sets.members(attribute):
             fail(f"{SMS_DOMAIN} is not in {attribute}")
+    # The platform gives a user's directories that user's categories at run time, in the preparation of the user's
+    # storage (/data/user_de/<id> from the second boot of a data image on, /data/data from the first), not through its
+    # file contexts. The multi-level constraint on searching a directory that is not application data lets a subject
+    # through only when its level dominates, or it is mlstrustedsubject. The service has no categories and every
+    # system application is trusted: without it the service cannot reach its record at all.
+    trusted = sets.members("mlstrustedsubject")
+    if SMS_DOMAIN not in trusted:
+        fail(f"{SMS_DOMAIN} is not in mlstrustedsubject: the directories of the user it runs for carry categories "
+             "that its level lacks, so it could not search the path of its record")
+    for daemon in (SMS_LISTENER, SMS_WAKE):
+        if daemon in trusted:
+            fail(f"{daemon} is in mlstrustedsubject: it searches no directory of the user")
+    for attribute in ("coredomain", "unconstrained_vsock_violators"):
+        if SMS_LISTENER not in sets.members(attribute):
+            fail(f"{SMS_LISTENER} is not in {attribute}")
+    if SMS_WAKE not in sets.members("coredomain"):
+        fail(f"{SMS_WAKE} is not in coredomain")
+    if SMS_WAKE in sets.members("unconstrained_vsock_violators"):
+        fail(f"{SMS_WAKE} is in unconstrained_vsock_violators: the waker touches no vsock socket")
     found: set[str] = set()
     for rule in rules_of("service_manager"):
         if rule.targets is not None and "find" in rule.permissions and specific(rule):
@@ -5818,6 +6733,8 @@ def check_sms_policy(contexts: list[str], policies: tuple[bytes, ...], seapp_con
         fail(f"{sorted(data_holders - {SMS_DOMAIN} - SMS_DATA_MANAGERS)} hold rights on {SMS_DATA_TYPE}: only "
              f"{SMS_DOMAIN} and the managers of application data may")
 
+    check_sms_holder_policy(contexts, policies, sets, rules_of, file_contexts, build_variant)
+
     # service.adb.listen_addrs: who may set it.
     label = property_label(ADB_LISTEN_ADDRS_PROPERTY, contexts)
     if label is None:
@@ -5842,6 +6759,72 @@ def check_sms_policy(contexts: list[str], policies: tuple[bytes, ...], seapp_con
         other = seapp_context_for(entries, "system", "platform", package)
         if other is None or other.get("domain") != "system_app":
             fail(f"seapp_contexts select {other} for {package}: it stays in system_app")
+
+
+def check_sms_service_files(archive: zipfile.ZipFile, infos: dict[str, zipfile.ZipInfo]) -> None:
+    """The text message service runs only while messages are in flight: its application has one service that no
+    application can start and is not persistent; the holder of its vsock port starts with its class and the waker
+    only through the holder's control property, and the waker runs one command."""
+    rc = read_small(archive, infos[SMS_INIT_RC]).decode("utf-8", errors="strict")
+    services = init_services(rc)
+    if sorted(services) != sorted(SMS_INIT_SERVICES):
+        fail(f"the text message init script must define the services {sorted(SMS_INIT_SERVICES)}: {sorted(services)}")
+    for name, (executable, options) in SMS_INIT_SERVICES.items():
+        found_executable, found_options = services[name]
+        if found_executable != executable:
+            fail(f"the text message service {name} runs {found_executable}, not {executable}")
+        if sorted(found_options) != sorted(options):
+            fail(f"the text message service {name} has the options {found_options}, not exactly {list(options)}: it "
+                 "takes its domain from its file label and holds no capability")
+    if init_actions(rc):
+        fail("the text message init script has a trigger: the holder starts with its class and the waker only "
+             "through its control property")
+    code = [
+        line.strip() for line in read_small(archive, infos[SMS_WAKE_SCRIPT]).decode("utf-8", errors="strict").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if code != [SMS_WAKE_COMMAND]:
+        fail(f"{SMS_WAKE_SCRIPT} must run exactly '{SMS_WAKE_COMMAND}': {code}")
+    try:
+        with zipfile.ZipFile(io.BytesIO(read_small(archive, infos[SMS_APK], 4 << 20))) as apk:
+            elements = manifest_elements(apk.read("AndroidManifest.xml"))
+    except (KeyError, OSError, ValueError, struct.error, IndexError, zipfile.BadZipFile) as problem:
+        fail(f"{SMS_APK} has no readable manifest: {problem}")
+    names = [name for name, _ in elements]
+    first = {name: attributes for name, attributes in reversed(elements)}
+    if names[:1] != ["manifest"] or first["manifest"].get("package") != SMS_PACKAGE:
+        fail(f"{SMS_APK} is the package {first.get('manifest', {}).get('package')}, not {SMS_PACKAGE}")
+    if first["manifest"].get("sharedUserId") != "android.uid.system":
+        fail(f"{SMS_APK} does not share the system uid: the protected SMS broadcasts need it")
+    for kind, wanted in (("application", 1), ("service", 1)):
+        if names.count(kind) != wanted:
+            fail(f"{SMS_APK} has {names.count(kind)} {kind} elements, not {wanted}: the application has one service "
+                 "and nothing else")
+    # The build injects one <uses-sdk> into every packaged manifest (the SDK levels of the platform it is built with);
+    # it is the only element beside the manifest, the application and its service, and it carries nothing but levels.
+    if names.count("uses-sdk") > 1:
+        fail(f"{SMS_APK} has {names.count('uses-sdk')} uses-sdk elements, not at most 1")
+    allowed = {"manifest", "application", "service", "uses-sdk"}
+    if set(names) - allowed:
+        fail(f"{SMS_APK} has {sorted(set(names) - allowed)}: the application has one service, no activity, receiver, "
+             "provider, filter or permission request, so that nothing but the holder's wake reaches it")
+    if "uses-sdk" in first and set(first["uses-sdk"]) - SMS_USES_SDK_ATTRIBUTES:
+        fail(f"{SMS_APK}: the uses-sdk element sets {sorted(set(first['uses-sdk']) - SMS_USES_SDK_ATTRIBUTES)}: it "
+             "carries SDK levels and nothing else")
+    application = first["application"]
+    if "persistent" in application:
+        fail(f"{SMS_APK}: the application sets persistent: nothing may run between messages")
+    if "name" in application:
+        fail(f"{SMS_APK}: the application names a class of its own")
+    service = first["service"]
+    if manifest_component_class(SMS_PACKAGE, service.get("name")) != f"{SMS_PACKAGE}.HostService":
+        fail(f"{SMS_APK}: the service is {service.get('name')!r}, not .HostService")
+    if service.get("exported") is not False:
+        fail(f"{SMS_APK}: the service's exported is {service.get('exported')!r}, not false")
+    for attribute in ("permission", "process", "enabled", "isolatedProcess", "externalService", "foregroundServiceType",
+                      "useAppZygote", "directBootAware"):
+        if attribute in service:
+            fail(f"{SMS_APK}: the service sets {attribute}")
 
 
 def check_adbd_launch_policy(contexts: list[str], policies: tuple[bytes, ...]) -> None:
@@ -6075,10 +7058,22 @@ def check_property_file(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> None
                 fail(f"unexpected ABI in {info.filename}: {key}={value!r}, not {expected!r}")
         if key == "ro.zygote" and value != VENDOR_MULTILIB_PROPERTIES["ro.zygote"]:
             fail(f"unexpected zygote in {info.filename}: {value}")
+        # Only a track that asks for the deep buffer reaches it: the property would also send
+        # flagless media to it (including a game's music), and with it the game's latency.
+        if key.strip() == AUDIO_DEEP_BUFFER_MEDIA:
+            fail(
+                f"{AUDIO_DEEP_BUFFER_MEDIA} is set in {info.filename}: media would no longer "
+                "keep the primary output unless it asks for the deep buffer"
+            )
         if key == OVERLAY_THEME_PROPERTY:
             fail(
                 f"{info.filename} sets {key}={value}: a vendor overlay theme enables overlays at "
                 "boot, and the navigation mode overlays are the platform's to choose"
+            )
+        if key == SAFE_MODE_PROPERTY:
+            fail(
+                f"{info.filename} sets {key}={value}: only the host's one-shot safe-mode argument sets it, "
+                "and an image that set it always would start in Android's safe mode at every boot"
             )
         if key == MOTION_ORIENTATION_PROPERTY:
             fail(
@@ -6089,6 +7084,23 @@ def check_property_file(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> None
             fail(
                 f"{info.filename} sets {key}={value}: the launch alone states whether the host has a "
                 "magnetometer, which lists the sensor and declares the compass feature"
+            )
+        if key == BLUETOOTH_PROPERTY:
+            fail(
+                f"{info.filename} sets {key}={value}: the launch alone states whether the host offers "
+                "Bluetooth; a property file that set it would start the HAL and declare the features at "
+                "every boot"
+            )
+        if (
+            key.startswith("bluetooth.profile.")
+            and key.endswith(".enabled")
+            and key not in BLUETOOTH_STACK_PROPERTIES
+            and value.lower() not in FALSE_PROPERTY_VALUES
+        ):
+            fail(
+                f"{info.filename} enables {key}: the stack's profile set is GATT alone, and "
+                f"{BLUETOOTH_STACK_RC} turns off only the profiles it names, so another enabled profile "
+                "would run for a host that offers Bluetooth"
             )
         if key == "persist.sys.usb.config":
             fail(
@@ -6383,6 +7395,13 @@ AUDIO_RING_PROPERTIES = {
     "ro.hardware.audio.tinyalsa.period_size_multiplier": "4",
 }
 AUDIO_HAL_DOMAIN = "hal_audio_default"
+# The mixer outputs of the primary audio policy, in order: name -> flags.
+AUDIO_OUTPUT_PORTS = {
+    "primary output": "AUDIO_OUTPUT_FLAG_PRIMARY",
+    "deep_buffer": "AUDIO_OUTPUT_FLAG_DEEP_BUFFER",
+}
+AUDIO_DEEP_BUFFER_MEDIA = "audio.deep_buffer.media"
+XINCLUDE_NAMESPACE = "http://www.w3.org/2001/XInclude"
 
 
 def check_audio_ring_policy(contexts: list[str], policies: tuple[bytes, ...]) -> None:
@@ -6414,6 +7433,15 @@ def check_audio_policy(
     except ET.ParseError as error:
         fail(f"cannot parse UML audio policy: {error}")
 
+    # The checks below read the primary policy as written. The overlay's file uses no XInclude,
+    # and one would put a module the checks never see (a board's primary-only module chosen
+    # over the two-output one left in its fallback, or the reverse) behind the ports they count.
+    if any(
+        element.tag.startswith("{" + XINCLUDE_NAMESPACE + "}") for element in primary_root.iter()
+    ):
+        fail("UML primary audio policy contains an XInclude: the verifier does not resolve "
+             "includes, so the module the framework loads would go unchecked")
+
     includes = {
         element.attrib["href"]
         for element in main_root.iter()
@@ -6439,17 +7467,42 @@ def check_audio_policy(
     profiles = elements("profile")
     device_ports = elements("devicePort")
     routes = elements("route")
+    # The outputs are exactly these two: the primary output (a fast mixer, the path of games and
+    # voice) and a deep-buffer output that only a track asking for a deep buffer reaches. The
+    # primary audio HAL declares the same two ports (route p0005): a policy port without one
+    # cannot be opened, and a third output has no substream of the Virtio sound device to use.
+    outputs = {
+        port.attrib.get("name"): port.attrib.get("flags")
+        for port in mix_ports
+        if port.attrib.get("role") == "source"
+    }
+    if outputs != AUDIO_OUTPUT_PORTS or [
+        port.attrib.get("name") for port in mix_ports if port.attrib.get("role") == "source"
+    ] != list(AUDIO_OUTPUT_PORTS):
+        fail("UML primary audio policy must declare exactly the two outputs "
+             f"{AUDIO_OUTPUT_PORTS}: {outputs}")
     if [port.attrib for port in mix_ports] != [
         {
             "name": "primary output",
             "role": "source",
             "flags": "AUDIO_OUTPUT_FLAG_PRIMARY",
         },
+        {
+            "name": "deep_buffer",
+            "role": "source",
+            "flags": "AUDIO_OUTPUT_FLAG_DEEP_BUFFER",
+        },
         {"name": "primary input", "role": "sink"},
     ]:
-        fail("UML primary audio policy must expose one ordinary mixer output "
-             "and one ordinary mixer input")
+        fail("UML primary audio policy must expose its primary and deep-buffer mixer "
+             "outputs and one ordinary mixer input")
     if [profile.attrib for profile in profiles] != [
+        {
+            "name": "",
+            "format": "AUDIO_FORMAT_PCM_16_BIT",
+            "samplingRates": "48000",
+            "channelMasks": "AUDIO_CHANNEL_OUT_STEREO",
+        },
         {
             "name": "",
             "format": "AUDIO_FORMAT_PCM_16_BIT",
@@ -6479,12 +7532,23 @@ def check_audio_policy(
         },
     ]:
         fail("UML primary audio policy must expose only its speaker and built-in microphone")
-    if [route.attrib for route in routes] != [
-        {"type": "mix", "sink": "Speaker", "sources": "primary output"},
-        {"type": "mix", "sink": "primary input", "sources": "Built-In Mic"},
+    # A route's sources are the names in a comma-separated list, each looked up by tag name
+    # (Serializer.cpp's RouteTraits deserializer, which adds the route to every one): their
+    # order is no part of the route, a repeated name and one led by a space are.
+    if [
+        (
+            {name: value for name, value in route.attrib.items() if name != "sources"},
+            collections.Counter(
+                source for source in route.attrib.get("sources", "").split(",") if source
+            ),
+        )
+        for route in routes
+    ] != [
+        ({"type": "mix", "sink": "Speaker"}, collections.Counter(AUDIO_OUTPUT_PORTS.keys())),
+        ({"type": "mix", "sink": "primary input"}, collections.Counter(["Built-In Mic"])),
     ]:
-        fail("UML primary audio routes do not connect the mixer to the speaker "
-             "and the built-in microphone to the input mixer")
+        fail("UML primary audio routes do not connect the primary and deep-buffer mixers to "
+             "the speaker and the built-in microphone to the input mixer")
     if [item.text for item in elements("item")] != ["Speaker", "Built-In Mic"]:
         fail("UML primary audio policy must attach only its speaker and built-in microphone")
     if set(re.findall(rb"AUDIO_DEVICE_IN_[A-Z0-9_]+", primary_payload)) != {
@@ -6750,7 +7814,7 @@ def main() -> None:
                 if path.suffix == ".apex":
                     check_apex_payload_filesystem(archive, info)
                     apex_count += 1
-            if path.name in {"build.prop", "default.prop"}:
+            if path.name in {"build.prop", "default.prop", "prop.default"}:
                 check_property_file(archive, info)
             if path.parts[0] not in TARGET_PARTITIONS:
                 continue
@@ -6784,8 +7848,11 @@ def main() -> None:
         check_pinner_overlay(archive, infos)
         check_application_manifests(archive, infos, build_variant)
         check_thermal_hal(archive, infos)
+        check_bluetooth(archive, infos)
         check_camera(archive, infos)
         check_gamepad_relay(archive, infos)
+        check_edges_power_save(archive, infos)
+        check_sms_service_files(archive, infos)
         check_cas_hal(archive, infos)
         check_wifi_hals(archive, infos)
         check_adbd_launch_properties(archive, infos)

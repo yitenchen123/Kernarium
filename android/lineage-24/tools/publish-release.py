@@ -23,17 +23,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pinned_source  # noqa: E402
 import sign_release  # noqa: E402
+import magisk_image  # noqa: E402
 from release_common import (  # noqa: E402
     DIRECTORY_PREFIX,
-    PAYLOAD_SPECS,
     PRODUCT_FAMILY,
     RELEASE_ID_RE,
     SCHEMA_VERSION,
+    boot_options_of,
     error,
     fail,
     parse_env,
+    payload_specs,
     read_routes,
     require_release_build_variant,
+    root_record,
     tracked_identity,
     verify_disk_boot_payloads,
     verify_kernel_config,
@@ -111,6 +114,73 @@ def read_properties(archive: zipfile.ZipFile, member: str) -> dict[str, str]:
         if separator and key not in values:
             values[key] = value
     return values
+
+
+# Where the build installs the helper and the file that holds the property the product sets for it: the system_ext
+# partition's own build.prop, which the build writes beside the partition's etc files.
+DISPLAY_EDGES_APK = "SYSTEM_EXT/priv-app/KernariumEdges/KernariumEdges.apk"
+SYSTEM_EXT_PROPERTIES = "SYSTEM_EXT/etc/build.prop"
+
+
+def display_edges_version(archive: zipfile.ZipFile) -> int | None:
+    """The display edges protocol version of the image's helper, from the system_ext
+    properties the product sets (ro.kernarium.display_edges); None for an image
+    without the helper, whose manifest then records none. An image that carries the
+    helper and names no version is refused: the host would hide the option on it."""
+    names = archive.namelist()
+    text = None
+    if SYSTEM_EXT_PROPERTIES in names:
+        text = read_properties(archive, SYSTEM_EXT_PROPERTIES).get("ro.kernarium.display_edges")
+    if text is None:
+        if DISPLAY_EDGES_APK in names:
+            fail(f"the image carries {DISPLAY_EDGES_APK} but {SYSTEM_EXT_PROPERTIES} sets no ro.kernarium.display_edges")
+        return None
+    if re.fullmatch(r"[1-9]", text) is None:
+        fail(f"the image's ro.kernarium.display_edges is not a protocol version from 1 to 9: {text}")
+    return int(text)
+
+
+# The property the product sets for an image whose overlay manager takes the shape of the screen that the host states at boot
+# (the same file); the manifest names it as the boot option "edges".
+DISPLAY_EDGES_BOOT_PROPERTY = "ro.kernarium.display_edges_boot"
+
+
+def display_edges_boot(archive: zipfile.ZipFile, display_edges: int | None) -> bool:
+    """Whether the image's overlay manager takes the boot shape, from the system_ext properties the product sets.
+    The property is 1 or absent; an image that sets it without the helper is refused: the host passes the value
+    only to a release that also answers the exchange that follows."""
+    text = None
+    if SYSTEM_EXT_PROPERTIES in archive.namelist():
+        text = read_properties(archive, SYSTEM_EXT_PROPERTIES).get(DISPLAY_EDGES_BOOT_PROPERTY)
+    if text is None:
+        return False
+    if text != "1":
+        fail(f"the image's {DISPLAY_EDGES_BOOT_PROPERTY} is not 1: {text}")
+    if display_edges is None:
+        fail(f"the image sets {DISPLAY_EDGES_BOOT_PROPERTY} but carries no display edges helper")
+    return True
+
+
+# The media bridge's reader tool, and the property that names the protocol version it speaks (the same file).
+MEDIA_BRIDGE_COMMAND = "SYSTEM_EXT/bin/kernarium_media"
+
+
+def media_bridge_version(archive: zipfile.ZipFile) -> int | None:
+    """The media bridge protocol version of the image's reader tool, from the system_ext
+    properties the product sets (ro.kernarium.media_bridge); None for an image without the
+    tool, whose manifest then records none. An image that carries the tool and names no
+    version is refused: the host would not use it."""
+    names = archive.namelist()
+    text = None
+    if SYSTEM_EXT_PROPERTIES in names:
+        text = read_properties(archive, SYSTEM_EXT_PROPERTIES).get("ro.kernarium.media_bridge")
+    if text is None:
+        if MEDIA_BRIDGE_COMMAND in names:
+            fail(f"the image carries {MEDIA_BRIDGE_COMMAND} but {SYSTEM_EXT_PROPERTIES} sets no ro.kernarium.media_bridge")
+        return None
+    if re.fullmatch(r"[1-9]", text) is None:
+        fail(f"the image's ro.kernarium.media_bridge is not a protocol version from 1 to 9: {text}")
+    return int(text)
 
 
 def property_value(values: dict[str, str], keys: tuple[str, ...], label: str) -> str:
@@ -231,6 +301,21 @@ def main() -> None:
     )
     parser.add_argument("--mkbootfs", type=Path, required=True)
     parser.add_argument("--mkbootimg", type=Path, required=True)
+    root = parser.add_mutually_exclusive_group(required=True)
+    root.add_argument(
+        "--magisk-apk",
+        type=Path,
+        help=(
+            "the official APK of the Magisk release that metadata/magisk.env pins: the "
+            "release carries it, unmodified, and the Magisk-patched copy of its own "
+            "init_boot under root/ (assemble-image.sh --magisk-apk makes both)"
+        ),
+    )
+    root.add_argument(
+        "--without-root",
+        action="store_true",
+        help="publish a release without root/: it has no Magisk root files",
+    )
     args = parser.parse_args()
 
     if RELEASE_ID_RE.fullmatch(args.release_id) is None:
@@ -256,6 +341,7 @@ def main() -> None:
             fail(f"the signing key directory must not live inside the {label}")
     mkbootfs = regular_file(args.mkbootfs, "mkbootfs", executable=True)
     mkbootimg = regular_file(args.mkbootimg, "mkbootimg", executable=True)
+    magisk_apk = regular_file(args.magisk_apk, "Magisk APK") if args.magisk_apk else None
     first_boot_artifacts = regular_directory(
         args.first_boot_artifacts, "first-boot artifact directory"
     )
@@ -338,6 +424,7 @@ def main() -> None:
         "--mkbootfs", str(mkbootfs),
         "--mkbootimg", str(mkbootimg),
         "--output-dir", str(disk_dir),
+        *(["--magisk-apk", str(magisk_apk)] if magisk_apk is not None else []),
     ])
     target_files = signed_archive
     run([
@@ -371,6 +458,16 @@ def main() -> None:
         str(android_root / "support/image/disk-policy.json"),
     ])
     verify_disk_boot_payloads(disk, disk_layout, android_root, structural=False)
+    root_dir = disk_dir / magisk_image.ROOT_DIRECTORY
+    root = None
+    if magisk_apk is not None:
+        # The files assemble-image.sh made from the signed disk, and the record the
+        # manifest keeps of them; verify_release below checks them against the
+        # pin, the disk's own init_boot and each other.
+        root_dir = regular_directory(root_dir, "root files directory")
+        root = root_record(root_dir, disk, disk_layout)
+    elif root_dir.exists() or root_dir.is_symlink():
+        fail("assemble-image.sh made root files that --without-root does not publish")
 
     java_candidates = (
         aosp_source / "prebuilts/jdk/jdk21/linux-x86/bin/java",
@@ -425,6 +522,16 @@ def main() -> None:
             ("ro.build.version.security_patch", "ro.system.build.version.security_patch"),
             "security patch level",
         )
+        # What a start of the image can take beyond the ordinary one, as the image
+        # itself says: the verifier required the init file that turns the host's
+        # safe-mode argument into Android's safe mode and the Bluetooth HAL that init
+        # starts for a host that offers Bluetooth, and the manifest names each option
+        # only because the file that makes the image take it is in the image.
+        display_edges = display_edges_version(archive)
+        boot_options = boot_options_of(
+            archive.namelist(),
+            {DISPLAY_EDGES_BOOT_PROPERTY: "1"} if display_edges_boot(archive, display_edges) else None,
+        )
         # The ABIs the image enables, in its own preference order.
         abi_list = [
             abi.strip()
@@ -435,6 +542,8 @@ def main() -> None:
             ).split(",")
             if abi.strip()
         ]
+
+        media_bridge = media_bridge_version(archive)
 
         temporary_parent = Path(tempfile.mkdtemp(
             prefix=f".{directory_name}.", dir=release_root
@@ -468,6 +577,9 @@ def main() -> None:
             )
 
             copy_regular(disk, staging / "guest/system.img")
+            if root is not None:
+                for relative in magisk_image.root_payload_specs(root):
+                    copy_regular(disk_dir / relative, staging / relative)
 
             resolved_manifest = run(
                 ["repo", "manifest", "-r"], cwd=aosp_source, capture=True
@@ -516,6 +628,11 @@ def main() -> None:
                     for name, digest in sorted(certificate_digests.items())
                 ),
             ]
+            if root is not None:
+                receipt_rows += [
+                    ("root_magisk", f"{root['magisk']['name']} {root['magisk']['version_name']}"),
+                    ("root_apk_sha256", root["apk"]["sha256"]),
+                ]
             write_receipt(staging / "provenance/build-receipt.tsv", receipt_rows)
 
             manifest = {
@@ -539,6 +656,9 @@ def main() -> None:
                     "product": aosp_metadata["LINEAGE24_PRODUCT"],
                     "release_config": aosp_metadata["LINEAGE24_RELEASE_CONFIG"],
                     "abi_list": abi_list,
+                    **({"display_edges": display_edges} if display_edges is not None else {}),
+                    **({"media_bridge": media_bridge} if media_bridge is not None else {}),
+                    **({"boot_options": boot_options} if boot_options else {}),
                 },
                 "source": {**source, "routes": source_routes},
                 "kernel": {
@@ -567,6 +687,7 @@ def main() -> None:
                         "explicit pinned linker",
                         "explicit AOSP VINTF checker",
                         "signed with a private release key set",
+                        *(["pinned Magisk root files"] if root is not None else []),
                     ],
                     "builder": {
                         "os": platform.platform(),
@@ -582,7 +703,9 @@ def main() -> None:
                 },
                 "inventory": [],
             }
-            for relative, (role, file_format) in sorted(PAYLOAD_SPECS.items()):
+            if root is not None:
+                manifest["root"] = root
+            for relative, (role, file_format) in sorted(payload_specs(manifest).items()):
                 payload = staging / relative
                 regular_file(payload, f"published payload {relative}")
                 manifest["inventory"].append({

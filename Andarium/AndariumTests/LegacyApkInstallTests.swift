@@ -566,7 +566,8 @@ struct LegacyApkInstallAlertTests {
 
     /// A running guest. The person normally reached Settings through the side keys, which ends
     /// their tip, so the tests leave the keys open; `leavingTheTip` keeps them closed, as on a
-    /// folding iPhone's cover or standing deck, where the tip can be up.
+    /// phone or an iPad, where the tip can be up. A folding iPhone's cover and standing deck hold
+    /// their keys in a column and a row that are always open, with no tip.
     private func running(leavingTheTip: Bool = false) -> (AppModel, StubDriver) {
         let system = SystemInfo(
             version: "17", release: "r2", kernel: "Linux 6.18", architecture: "arm64, 4 KB pages", appVersion: "1")
@@ -601,6 +602,48 @@ struct LegacyApkInstallAlertTests {
         return nil
     }
 
+    /// What VoiceOver's double tap does to `element`: the element is asked to activate, and a control
+    /// that declines it is tapped. Whether it took the activation is the result: an element that is
+    /// no control and declines it has not been activated, whatever it did. Before iOS 27 the label is
+    /// on the text inside a button, and the views around it up to the alert answer in its place.
+    private func activate(_ element: UIView) -> Bool {
+        var candidate: UIView? = element
+        while let view = candidate {
+            if view.accessibilityActivate() { return true }
+            if let control = view as? UIControl {
+                control.sendActions(for: .touchUpInside)
+                return true
+            }
+            guard #unavailable(iOS 27.0) else { return false }
+            candidate = view.superview
+        }
+        return false
+    }
+
+    /// The double tap on the alert's button `title`: the element is asked to activate. Before iOS 27
+    /// UIKit's view for an alert's button declines that and does nothing, and VoiceOver then taps the
+    /// button where it is; a hosted test has no finger, so the button's action runs, as the tap
+    /// makes UIKit run it.
+    private func activate(_ element: UIView, titled title: String, on alert: UIAlertController) -> Bool {
+        if activate(element) { return true }
+        guard #unavailable(iOS 27.0) else { return false }
+        guard let action = alert.actions.first(where: { $0.title == title }),
+              let handler = action.value(forKey: "handler") as AnyObject? else { return false }
+        unsafeBitCast(handler, to: (@convention(block) (UIAlertAction) -> Void).self)(action)
+        return true
+    }
+
+    /// The views from `element` up to the window, as a failure names them.
+    private func chain(_ element: UIView) -> String {
+        var parts: [String] = []
+        var candidate: UIView? = element
+        while let view = candidate {
+            parts.append("\(type(of: view))(label \(view.accessibilityLabel ?? "nil"), element \(view.isAccessibilityElement), control \(view is UIControl))")
+            candidate = view.superview
+        }
+        return parts.joined(separator: " < ")
+    }
+
     /// Raises the question for a file Android refuses for its version, with the real screens up.
     private func raise(
         _ model: AppModel, _ driver: StubDriver, over controller: AndariumHostingController<some View>
@@ -629,18 +672,21 @@ struct LegacyApkInstallAlertTests {
         #expect(shown.title == LegacyInstallWords.title)
         #expect(shown.title == "Install this app anyway?")
         let message = try #require(shown.message)
-        #expect(message.hasPrefix("This app was built for a much older version of Android. Android blocks apps like this"))
-        #expect(message.contains("privacy and security protections"))
+        #expect(message.hasPrefix("This app was built for a much older Android. Android blocks such apps"))
+        #expect(message.contains("privacy and security"))
         #expect(message.contains("may not work properly"))
-        #expect(message.contains("API level 7") && message.contains("API level 24"))
+        #expect(!message.contains("API level"))
         #expect(!message.contains("INSTALL_") && !message.contains("FAILED") && !message.contains("VM"))
         // Two actions: Cancel, which has the cancel style (the bold default of an alert), and
         // Install anyway, which is a plain action and not a destructive one.
         let styles = Dictionary(uniqueKeysWithValues: shown.actions.map { ($0.title ?? "", $0.style) })
         #expect(styles == ["Cancel": .cancel, "Install anyway": .default])
         #expect(shown.actions.count == 2)
-        // Cancel is the default action, the one an alert shows in bold.
-        #expect(shown.preferredAction?.title == "Cancel")
+        // Cancel is the default action, the one an alert shows in bold. From iOS 27 UIKit names it the
+        // alert's preferred action; before it the cancel style is all that makes it the bold one.
+        if #available(iOS 27.0, *) {
+            #expect(shown.preferredAction?.title == "Cancel")
+        }
         // VoiceOver finds both buttons by name.
         #expect(control(labelled: "Cancel", in: shown.view) != nil)
         #expect(control(labelled: "Install anyway", in: shown.view) != nil)
@@ -665,9 +711,7 @@ struct LegacyApkInstallAlertTests {
             let title = installAnyway ? "Install anyway" : "Cancel"
             let button = try #require(control(labelled: title, in: shown.view), "\(title) is not on the alert")
             // What VoiceOver does with a double tap; a control that declines it is tapped.
-            if !button.accessibilityActivate(), let control = button as? UIControl {
-                control.sendActions(for: .touchUpInside)
-            }
+            try #require(activate(button, titled: title, on: shown), "\(title) takes no activation: \(chain(button))")
             try #require(await eventually { model.legacyInstallQuestion == nil }, "\(title) answered nothing")
             if installAnyway {
                 try #require(await eventually { model.busy?.result != nil })
@@ -688,6 +732,10 @@ struct LegacyApkInstallAlertTests {
         defer { lease.give() }
         let controller = AndariumHostingController(
             rootView: RootView(entry: AppEntry(overrides: LaunchOverrides())).environment(model), model: model)
+        // The tip is beside the keys on an edge, a phone's or an iPad's; a display that folds
+        // lays them out by its pose (`FoldSessionHostingTests`), so the scene reads as one that
+        // does not fold.
+        controller.foldReader.stub = { nil }
         lease.window.rootViewController = controller
         try #require(await eventually { controller.presentedViewController != nil }, "the tip never came up")
         #expect(alert(over: controller) == nil)
@@ -733,7 +781,7 @@ struct LegacyApkInstallAlertTests {
         // The alert is on screen before its buttons are built.
         try #require(await eventually { control(labelled: "Cancel", in: shown.view) != nil }, "no Cancel on the alert")
         let cancel = try #require(control(labelled: "Cancel", in: shown.view))
-        if !cancel.accessibilityActivate(), let control = cancel as? UIControl { control.sendActions(for: .touchUpInside) }
+        try #require(activate(cancel, titled: "Cancel", on: shown), "Cancel takes no activation: \(chain(cancel))")
         try #require(await eventually { alert(over: controller) == nil && model.busy == nil })
         #expect(driver.installAttempts == [false])
     }
@@ -777,18 +825,17 @@ struct LegacyApkInstallAlertTests {
         #expect(driver.installAttempts == [false])
     }
 
-    @Test func theNumbersAreLeftOutWhenTheAnswerNamesNone() {
-        let plain = LegacyInstallWords.message(for: LegacyTarget())
-        #expect(!plain.contains("API level"))
-        #expect(LegacyInstallWords.message(for: LegacyTarget(appLevel: 7)) == plain)
-        #expect(LegacyInstallWords.message(for: LegacyTarget(appLevel: 7, requiredLevel: 24)).hasPrefix(plain))
+    @Test func theMessageNamesNoApiLevelWhateverTheAnswerSaid() {
+        #expect(!LegacyInstallWords.message.contains("API level"))
+        let hasNumber = LegacyInstallWords.message.contains { $0.isNumber }
+        #expect(!hasNumber)
     }
 
     @Test(arguments: ["ja", "zh-Hans", "zh-Hant"])
     func theWordsAreInEveryLanguageTheApplicationShips(language: String) {
         for key in [
             "Install this app anyway?", "Install anyway", "Cancel",
-            "This app was built for a much older version of Android. Android blocks apps like this because they predate its newer privacy and security protections. If you install it anyway, it may not work properly.",
+            "This app was built for a much older Android. Android blocks such apps for privacy and security, and the app may not work properly.",
         ] {
             let translated = String(
                 localized: LocalizedStringResource(String.LocalizationValue(key), locale: Locale(identifier: language), bundle: .main))

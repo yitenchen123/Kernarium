@@ -2,6 +2,7 @@
 import AndariumCore
 import AndariumCoreTestSupport
 import Foundation
+import GuestHostCore
 import Testing
 @testable import Andarium
 
@@ -25,7 +26,12 @@ final class StubDriver: RuntimeDriver {
         if eraseFails { throw InstanceError.refused("Nothing could be deleted.") }
         erased += 1
     }
-    func save(_ guest: Guest) throws { savedGuest = guest }
+    /// Makes the next saves fail, as a full disk does.
+    var saveError: (any Error)?
+    func save(_ guest: Guest) throws {
+        if let saveError { throw saveError }
+        savedGuest = guest
+    }
     func startPlan() -> StartPlan? { plan }
     /// Whether the guest's first Android boot has not been seen to complete.
     var firstBootIsPending = false
@@ -43,7 +49,27 @@ final class StubDriver: RuntimeDriver {
         begun.append((mode, kind))
         begunGuests.append(guest)
         savedWhenBegun.append(savedGuest)
+        // The runtime begins the run's record with the ramdisk the boot
+        // uses; a test that plays a boot that never began, or one that
+        // restarted into recovery, sets `sessionRecord` itself.
+        if recordsTheBoot {
+            let ramdisk = mode == .recovery ? "recovery" : guest.root.startRooted ? "root" : "stock"
+            sessionRecord = SessionRecord(text: """
+                uml-session 8
+                state running
+                end running
+                status 0
+                pid 1
+                started \(Int(Date().timeIntervalSince1970))
+                boot unobserved
+                restarts 0
+                ramdisk \(ramdisk)
+
+                """)
+        }
     }
+    /// Whether `begin` leaves the record of the boot it began, as the runtime does.
+    var recordsTheBoot = true
     func restoreUpdate() async throws {
         if restoreFails { throw InstanceError.refused("No update is pending.") }
         restored += 1
@@ -51,12 +77,38 @@ final class StubDriver: RuntimeDriver {
         plan = .update(from: "r1", to: "r2")
     }
     var savedGuest: Guest?
+    /// What the carried release holds for root, and the guest's shell, as a
+    /// test with root plays them (`RootStartTests`); none for any other.
+    var rootRelease: RootRelease?
+    var rootApkURL: URL?
+    var guestShell: (any GuestShell)?
+    /// The runtime's record of the run that was begun, as the test plays it.
+    var sessionRecord: SessionRecord?
+    /// The runtime's own record files, for a test that plays a relaunch
+    /// after a run; with none, `sessionRecord` is the record.
+    var runRecord: RunRecord?
+    func currentSessionRecord() -> SessionRecord? {
+        if let runRecord { return runRecord.read() }
+        return sessionRecord
+    }
+    /// How many times the model settled a run's record.
+    private(set) var retiredRunRecords = 0
+    /// Whether the driver says the earlier run's record is this process's own.
+    var retiredAnEarlierRun = false
+    func retireRunRecord() {
+        retiredRunRecords += 1
+        sessionRecord = nil
+        runRecord?.retire()
+    }
     /// The denials of the network the model told the driver, in order; nil is none.
     private(set) var networkNotices: [NetworkDenial?] = []
     func setNetworkNotice(_ denial: NetworkDenial?) { networkNotices.append(denial) }
     /// What Settings' "When hot" told the driver, in order.
     private(set) var heatLimits: [Bool] = []
     func setHeatLimit(_ on: Bool) { heatLimits.append(on) }
+    /// How often the choice in force changed while a guest could be running.
+    private(set) var backgroundModeChanges = 0
+    func backgroundModeChanged() { backgroundModeChanges += 1 }
     /// What the Haptics switch told the driver.
     var haptics = true
     func setHaptics(_ on: Bool) { haptics = on }
@@ -85,7 +137,20 @@ final class StubDriver: RuntimeDriver {
         return memories[min(memoryAsked, memories.count - 1)]
     }
     var debuggerAttached = false
-    func jitDebuggerAttached() -> Bool { debuggerAttached }
+    /// How many times the attachment was read: where the JIT is not offered the
+    /// process is never probed.
+    private(set) var attachmentReads = 0
+    func jitDebuggerAttached() -> Bool {
+        attachmentReads += 1
+        return debuggerAttached
+    }
+    /// Answers that come first, in turn, before `jitAnswer`; a hook runs as the
+    /// preparation is asked, for a test that has a debugger come or go meanwhile.
+    var jitAnswersFirst: [JitAnswer] = []
+    var onPrepareJit: (() -> Void)?
+    /// Runs once as the answer is ready, after the debugger that served the
+    /// request left: for another to attach before the application reads it.
+    var afterPrepareJit: (() -> Void)?
     /// What the JIT preparation answers and what it was asked, in order. A
     /// debugger that serves the request has left once the answer is ready or
     /// disabled. A test can hold the preparation to have a start catch it.
@@ -93,12 +158,25 @@ final class StubDriver: RuntimeDriver {
     private(set) var jitAsked: [(wanted: Bool, shape: JitShape)] = []
     var holdsJit = false
     private var heldJit: CheckedContinuation<Void, Never>?
+    /// What a ready answer prepared the memory for, and whether that holds a
+    /// guest (the runtime's rule: by default the same shape).
+    private(set) var jitPrepared: JitShape?
+    var jitHolds: (JitShape, JitShape) -> Bool = { $0 == $1 }
     func prepareJit(wanted: Bool, shape: JitShape) async -> JitAnswer {
         jitAsked.append((wanted, shape))
         if holdsJit { await withCheckedContinuation { heldJit = $0 } }
-        let answer = wanted ? jitAnswer : .disabled
+        onPrepareJit?()
+        let answer = wanted ? (jitAnswersFirst.isEmpty ? jitAnswer : jitAnswersFirst.removeFirst()) : .disabled
         if answer == .ready || answer == .disabled { debuggerAttached = false }
+        if wanted, answer == .ready { jitPrepared = shape }
+        if let after = afterPrepareJit {
+            afterPrepareJit = nil
+            after()
+        }
         return answer
+    }
+    func jitMemoryFits(_ shape: JitShape) -> Bool {
+        jitPrepared.map { jitHolds($0, shape) } ?? false
     }
     func releaseJit() {
         heldJit?.resume()
@@ -143,6 +221,9 @@ final class StubDriver: RuntimeDriver {
     func createBugReport(update: @escaping @Sendable (BusyUpdate) -> Void) async throws -> URL {
         try await bugReport(update)
     }
+    /// The words about Bluetooth the driver gives the bug report; none for a driver with no session.
+    var bluetoothReport: BugReportArchive.Entry?
+    func bluetoothReportEntry() -> BugReportArchive.Entry? { bluetoothReport }
     var install: (@Sendable (@Sendable (BusyUpdate) -> Void) async throws -> Void) = { _ in }
     private(set) var installed = 0
     /// Whether each attempt carried the flag, in order.
@@ -166,6 +247,14 @@ final class StubDriver: RuntimeDriver {
             try await install(update)
         }
         return installOutcome
+    }
+
+    /// How many times the model asked for the release's own Magisk app to be
+    /// put in; the same `install` answers it.
+    private(set) var rootInstalls = 0
+    func installRootApp() async throws {
+        rootInstalls += 1
+        try await install { _ in }
     }
 
     /// Android's screen reader as the stub plays it: what the guest holds
@@ -312,7 +401,14 @@ final class StubDriver: RuntimeDriver {
     }
     /// What Android's storage reads as; a test sets it as a boot would.
     var storage: Bool? = true
-    func storageReady() async -> Bool? { storage }
+    /// How many times the model asked, and a test can hold the answer back.
+    private(set) var storageReads = 0
+    var holdsStorageReads = false
+    func storageReady() async -> Bool? {
+        storageReads += 1
+        while holdsStorageReads, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) }
+        return storage
+    }
     /// Each text message request the model handed over, in order.
     private(set) var smsSent: [GuestSmsRequest] = []
     /// How the stub answers a text message: a test sets it to hold the answer
@@ -339,6 +435,31 @@ final class StubDriver: RuntimeDriver {
         connectedComputers = 0
     }
     func localNetworkAddress() -> String? { address }
+    /// Runs after the model has read whether the listener is open: the last
+    /// thing it looks at before it asks for another.
+    var afterListeningIsRead: (() -> Void)?
+    var adbListening: Bool {
+        let value = listening
+        afterListeningIsRead?()
+        return value
+    }
+    /// The run, which the runtime's thread ends (`endRun`) before the model
+    /// is told, and the guest, which is not awake while it is resumed.
+    let run = RunStop()
+    var guestAwake = true
+    func endRun() { run.end() }
+    /// As the runtime opens it: for a live run with an awake guest, inside the
+    /// run's lock, which the end waits for.
+    func reopenAdbOverNetwork() throws -> Bool {
+        guard guestAwake else { return false }
+        return try run.whileLive {
+            try startAdbOverNetwork()
+            return true
+        } ?? false
+    }
+    /// The listener ends on its own, as iOS can end a listening socket while
+    /// the application is suspended.
+    func endListenerByItself() { listening = false }
 }
 
 /// The update, interrupted-update (Start retries, Restore, Erase) and

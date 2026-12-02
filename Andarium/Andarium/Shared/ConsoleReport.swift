@@ -3,12 +3,8 @@
 import AndariumCore
 import Foundation
 
-#if !APP_STORE
-
 /// The lines a run prints for the harness to read. Everything else on the
-/// console is the runtime's own `Kernarium:` output. An App Store build compiles this file
-/// and every call to it out, and its bundle check fails on a binary that
-/// carries one of these lines.
+/// console is the runtime's own `Kernarium:` output.
 enum ConsoleReport {
     enum ThermalPhase: String {
         case start, change, finish
@@ -44,6 +40,16 @@ enum ConsoleReport {
         active ? "Andarium: application active" : "Andarium: application inactive"
     }
 
+    #if ANDARIUM_BLUETOOTH && DEBUG
+    /// The run's Bluetooth report (`BluetoothReport.text`: fixed words and
+    /// counts) for a launch that states `ANDARIUM_BLUETOOTH_REPORT_SECONDS`:
+    /// one console line for each line of the report, each behind the words the
+    /// harness looks for, printed as one group.
+    static func bluetooth(_ report: String) -> String {
+        report.split(separator: "\n").map { "Andarium bluetooth report: \($0)" }.joined(separator: "\n")
+    }
+    #endif
+
     /// The line a statistics launch prints after each reading, for the iPad
     /// harness to read: the figures the screens show, the guest RAM the iPad
     /// holds and the boot they belong to. Sizes are whole mebibytes; a figure
@@ -59,5 +65,3 @@ enum ConsoleReport {
             + " memory=\(guestMemoryMiB) held=\(mebibytes(meter.ramHeldBytes)) boot=\(boot)"
     }
 }
-
-#endif

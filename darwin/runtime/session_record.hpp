@@ -43,7 +43,8 @@ namespace uml::runtime {
  * fd:, so a console on anything else shows none of it. For a guest whose
  * console reports its boot (set_session_boot_facts) the state also says "boot
  * completed", "boot unfinished" (init's output was seen, the boot did not
- * finish) or "boot unobserved" (neither was seen), and "restarts N". While the
+ * finish) or "boot unobserved" (neither was seen), "restarts N" and the boot's
+ * "ramdisk stock", "ramdisk root" or "ramdisk recovery". While the
  * boot has not completed the checkpoint thread rewrites the state with the
  * output so far whenever the output grew, so a process that is killed
  * mid-boot leaves where the boot had got; an end that the guest or the person
@@ -75,8 +76,11 @@ namespace uml::runtime {
  * thermal state and memory pressure, the gadget cache's reliefs, shed
  * accounts, renewals and largest account, the CPU time of the process and of
  * the vCPU carriers, and from the task's power information the share of that
- * time on performance cores and the energy, and on macOS the cycles per CPU
- * second ("-" on iOS, which has no published source for them). A row
+ * time on performance cores and the energy, on macOS the cycles per CPU
+ * second ("-" on iOS, which has no published source for them), and the
+ * underruns of the host's sound output (platform/audio_figures.hpp) and how
+ * long the application held the vCPUs down and raised them, as "throttle/raise"
+ * in milliseconds (platform/background_figures.hpp). A row
  * of the recent history covers the time since the checkpoint before it; a row
  * of the older history covers the memory_history_older_stride checkpoints it
  * stands for, so that nothing between two older rows goes unseen. A figure
@@ -135,7 +139,7 @@ inline constexpr std::size_t session_state_offset =
  * line. What identifies the installation is masked wherever the state quotes
  * it: the serial number, the adb key and the time zone that the session's
  * kernel arguments state (by their assignments and by value) and any hardware
- * address in its colon spelling, as the application's start log masks them.
+ * address in its colon spelling.
  * The values are matched on the text as the record stores it, after what it
  * drops or replaces, and on word boundaries: a longer word that holds one is
  * kept. */
@@ -223,6 +227,14 @@ enum class NetworkNotice : std::uint8_t {
 };
 
 void set_network_notice(NetworkNotice notice) noexcept;
+
+/* Reads whether this process was signed with the two capabilities a guest's
+ * memory needs (platform/apple/os_process_entitlements.hpp), once, before the
+ * first run of the process reserves address space of its own, and keeps one
+ * line the memory slot carries from then on: the decision and the readings it
+ * was made from, words and numbers only. A later call changes nothing; a
+ * record begun before the first call has no such line. Any thread. */
+void capture_process_entitlements() noexcept;
 
 /* What a call that settles the guest's storage ended with, for the storage
  * slot. `kind` is the call; `storage` is what the guest confirmed of its own
@@ -354,6 +366,25 @@ void checkpoint_session_memory() noexcept;
  * N"; for the others it says none and the checkpoints leave the state alone. */
 void set_session_boot_facts(bool console_reports_completion,
 	unsigned restarts) noexcept;
+
+/* Which ramdisk a boot starts the guest with, as the state says it: the
+ * release's own, the root image's (Magisk patched in) or recovery's. */
+enum class BootRamdisk : std::uint8_t {
+	unreported,
+	stock,
+	root,
+	recovery,
+};
+
+/* The ramdisk of the boot that begins, once the host has chosen it (after
+ * set_session_boot_facts, which forgets the one before). For a guest that
+ * reports its boot the state then also says "ramdisk stock", "ramdisk root"
+ * or "ramdisk recovery" on the line after "restarts N", which is how an
+ * application learns from the record alone whether the boot that ended was
+ * the root ramdisk's, whatever it asked for and whatever the guest restarted
+ * into. A boot whose ramdisk was never set, and a guest that does not
+ * report its boot, say none. Any thread. */
+void set_session_boot_ramdisk(BootRamdisk ramdisk) noexcept;
 
 /* Whether a session is writing to a record file. */
 [[nodiscard]] bool session_record_open() noexcept;

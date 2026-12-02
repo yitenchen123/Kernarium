@@ -16,7 +16,8 @@ import SwiftUI
 /// for it (`NoGoogleNotice.showsOnBoot`).
 ///
 /// A start that has run for three minutes (`SlowStart`; eight for a first
-/// start and the first after an update) without reaching Android puts a notice
+/// start and for the first after an update, unless that one boots Magisk)
+/// without reaching Android puts a notice
 /// above the steps: what the screen is waiting for, the step and the time, Stop
 /// (which asks first) and, where Send feedback is compiled in, Send feedback.
 /// The boot goes on behind it, and it goes away when the boot completes. There
@@ -113,11 +114,7 @@ struct BootView: View {
     /// The Simulator preview holds the steps still and lets the clock run, to
     /// capture one clock on the status line and the notice at two moments.
     private var clockRuns: Bool {
-        #if APP_STORE
-        false
-        #else
         model.previewClockRuns
-        #endif
     }
 
     /// The guest's display shows through, dimmed, on every boot but Recovery's.
@@ -147,11 +144,14 @@ struct BootView: View {
                 ?? String(localized: "Preparing")
             steps[0] = Step(title: steps[0].title, detail: detail, seconds: 0)
         }
-        #if !APP_STORE
         if model.preparingJit {
-            steps[0] = Step(title: steps[0].title, detail: JitStatus.preparing, seconds: 0)
+            steps[0] = Step(title: steps[0].title, detail: JitStatusLook.preparing.title, seconds: 0)
         }
-        #endif
+        // A start with root that puts the Magisk app in the guest has one more
+        // step, after Startup; no other start does (`RootAppStep`).
+        if model.rootAppInstalling, kind != .recovery {
+            steps.append(Step(title: RootWords.stepTitle, detail: RootWords.stepDetail, seconds: 1.0))
+        }
         return steps
     }
 
@@ -164,7 +164,13 @@ struct BootView: View {
             try? await Task.sleep(for: .milliseconds(200))
         }
         if Task.isCancelled { return }
-        withAnimation(.snappy) { stage = stepCount }
+        // Android is up. With root, the Magisk app is checked and put in before
+        // the screen ends: the fifth step is added only when an install begins.
+        await model.runRootAppStep(kind: kind) {
+            withAnimation(.snappy) { stage = BootSteps.rootAppStep }
+        }
+        if Task.isCancelled { return }
+        withAnimation(.snappy) { stage = model.rootAppInstalling ? BootSteps.countWithRootApp : stepCount }
         try? await Task.sleep(for: .seconds(0.4))
         if Task.isCancelled { return }
         model.finishBoot(kind)
@@ -244,23 +250,6 @@ struct BootView: View {
                 .modifier(BootPanel(dimmed: dimmed, radius: 22))
             }
 
-            #if !APP_STORE
-            if let sentence = model.jitLastStart?.fallbackSentence {
-                Label {
-                    Text(sentence)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "bolt.slash.fill")
-                        .foregroundStyle(Color.accentColor)
-                }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .modifier(BootPanel(dimmed: dimmed, radius: 22))
-            }
-            #endif
-
             // Last, below every sentence the boot says of itself.
             if NoGoogleNotice.showsOnBoot(kind, firstBootPending: model.bootStartedUnfinished) {
                 NoGoogleBootNote()
@@ -309,7 +298,7 @@ struct BootView: View {
                     .foregroundStyle(Color.accentColor)
             }
             .accessibilityAddTraits(.isHeader)
-            Text("The virtual machine is still starting. You can keep waiting, or stop it. To start it again after stopping, close Andarium in the App Switcher and open it again.")
+            Text("You can keep waiting, or stop it. To start again after a stop, close and reopen Andarium.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

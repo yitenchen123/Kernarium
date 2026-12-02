@@ -8,24 +8,24 @@ text is the key. The strings live in:
 
   Andarium/Localization/Localizable.xcstrings   the application's screens
   Andarium/Localization/InfoPlist.xcstrings     the permission explanations
-  Andarium/Localization/WhatsNew.xcstrings      the notes of both tracks, Shared/WhatsNew.json and Shared/WhatsNewAppStore.json
-  Andarium/Localization/JIT.xcstrings           the JIT texts (table "JIT"), carried by the builds that have JIT only
-  Andarium/Localization/Feedback.xcstrings      the texts of Send feedback (table "Feedback"), carried by the builds that have it only
-  Andarium/Localization/TipJar.xcstrings        the texts of Buy me tokens (table "TipJar"), carried by the builds that have it only
-  Andarium/Localization/Review.xcstrings        the text of Review on the App Store (table "Review"), carried by the builds that have it only
-  Andarium/Localization/StoreLink.xcstrings     the texts of the App Store notice (table "StoreLink"), carried by the TestFlight builds that have it only
-  Andarium/Localization/FollowX.xcstrings       the text of Follow developer on X (table "FollowX"), carried by the builds that have it only
+  Andarium/Localization/WhatsNew.xcstrings      the release notes, Shared/WhatsNew.json
+  Andarium/Localization/JIT.xcstrings           the JIT texts (table "JIT")
+  Andarium/Localization/Feedback.xcstrings      the texts of Send feedback (table "Feedback"), carried by the builds that name a receiver only
+  Andarium/Localization/FollowX.xcstrings       the text of Follow developer on X (table "FollowX"), carried by the builds that name a handle only
   Andarium/Localization/AppShortcuts.xcstrings  the phrases Siri and Search understand for Add to Home Screen (table "AppShortcuts")
   Andarium/AndariumCore/Sources/AndariumCore/Resources/Localizable.xcstrings
                                                 the words the model says
+  GuestHost/Core/Sources/GuestHostCore/Resources/Localizable.xcstrings
+                                                the words both applications say the same way (the update notice)
 
     localization.py check [--root DIR]
-    localization.py sync --stringsdata DIR [--stringsdata DIR ...] [--check] [--app-store] [--root DIR]
+    localization.py sync --stringsdata DIR [--stringsdata DIR ...] [--check] [--root DIR]
 
 `check` fails on anything a person would see as a defect in a translation: a
 key with no value, or a value that is not marked translated, in a language; a
 stale key; a format specifier or plural category that does not fit the source
-or the language; an unescaped `%`; a Google name, but for the notice that
+or the language; an unescaped `%` (in the What's New table, whose notes are
+shown as written, an escaped one instead); a Google name, but for the notice that
 Android has no Google apps, which names Google and Google Play services (below);
 a leaf (a plural form and an Info.plist value included) left as one of the
 English forms of its key, or
@@ -49,31 +49,20 @@ it merges the strings the Swift compiler extracted (`*.stringsdata`, found
 under each DIR after a build with `SWIFT_EMIT_LOC_STRINGS`) into the
 catalogs, adding a new key in the state `new` and marking a key no code uses
 `stale`. Give it the output of every target that shares a catalog. With
-`--check` it changes nothing and fails when a catalog would change. The output
-of an App Store build is checked with `--app-store --check`: that build has no
-JIT, so it must have extracted no string of the JIT table and no catalog of it
-is compared, and only a string the catalogs lack is a problem (a key of
-`#if !APP_STORE` code is not in its output).
+`--check` it changes nothing and fails when a catalog would change. A key of
+no text (a title written as a literal "") is refused with its place and syncs
+nothing.
 
-Send feedback is compiled in only where the build names a receiver
-(Andarium/README.md#send-feedback), and then its strings are extracted. A
-development check needs that build (`FEEDBACK_ADDRESS=feedback@example.com` on
-the `xcodebuild` line) and fails on one that extracted no string of the
-Feedback table, as the keys of code compiled out would read as stale. An App
-Store build with no receiver has none, and its Feedback catalog is not
-compared; one with a receiver is checked like the rest.
+Send feedback (Andarium/README.md#send-feedback) has its own Feedback table,
+built only where the build names a receiver: a check needs
+`FEEDBACK_ADDRESS=feedback@example.com` on the `xcodebuild` line and fails on a
+build that extracted no string of the table, as the keys of code compiled out
+would read as stale.
 
-Buy me tokens and Review on the App Store are the same: each has a table
-(TipJar, Review) built only where the feature is compiled in
-(Andarium/README.md#buy-me-tokens, #review-on-the-app-store). A development
-check needs a build that has them (the four `TIP_` settings and
-`REVIEW_ID=id0000000000` on the `xcodebuild` line) and fails on one that
-extracted no string of the table; an App Store build without the feature does
-not compare its catalog. Follow developer on X
-(Andarium/README.md#follow-developer-on-x) is the same with its FollowX table
-and `FOLLOW_X_HANDLE=example_handle`, and the App Store notice of TestFlight
-builds (Andarium/README.md#app-store-notice) with its StoreLink table and
-`STORE_LINK_ID=id0000000000`.
+Follow developer on X (Andarium/README.md#follow-developer-on-x) has its own
+FollowX table, built only where the build names a handle: a check needs
+`FOLLOW_X_HANDLE=example_handle` on the `xcodebuild` line and fails on a build
+that extracted no string of the table.
 """
 
 from __future__ import annotations
@@ -101,23 +90,25 @@ PLURAL_CATEGORIES = {
 }
 
 CORE_CATALOG = "Andarium/AndariumCore/Sources/AndariumCore/Resources/Localizable.xcstrings"
+GUEST_HOST_CATALOG = "GuestHost/Core/Sources/GuestHostCore/Resources/Localizable.xcstrings"
 CATALOGS = {
     "Localizable": "Andarium/Localization/Localizable.xcstrings",
     "InfoPlist": "Andarium/Localization/InfoPlist.xcstrings",
     "WhatsNew": "Andarium/Localization/WhatsNew.xcstrings",
     "JIT": "Andarium/Localization/JIT.xcstrings",
     "Feedback": "Andarium/Localization/Feedback.xcstrings",
-    "TipJar": "Andarium/Localization/TipJar.xcstrings",
-    "Review": "Andarium/Localization/Review.xcstrings",
-    "StoreLink": "Andarium/Localization/StoreLink.xcstrings",
     "FollowX": "Andarium/Localization/FollowX.xcstrings",
     "AppShortcuts": "Andarium/Localization/AppShortcuts.xcstrings",
     "AndariumCore": CORE_CATALOG,
+    "GuestHostCore": GUEST_HOST_CATALOG,
 }
 ENGLISH_ONLY = "Andarium/Localization/english-only.json"
-# The two tracks of release notes (the beta builds' and the App Store's); one table serves both.
-WHATS_NEW = ("Andarium/Andarium/Shared/WhatsNew.json", "Andarium/Andarium/Shared/WhatsNewAppStore.json")
+# The release notes the What's New table holds.
+WHATS_NEW = "Andarium/Andarium/Shared/WhatsNew.json"
 PROJECT = "Andarium/Andarium.xcodeproj/project.xcproj"
+# The tables whose texts are looked up by their text and shown as written, never formatted: a `%` in
+# them is a percent sign, `%%` would be shown as two, and nothing in them is a format specifier.
+UNFORMATTED_TABLES = ("WhatsNew",)
 # The target of the application: its settings name the permission texts.
 APPLICATION_TARGET = "Andarium"
 
@@ -125,9 +116,6 @@ APPLICATION_TARGET = "Andarium"
 # build names it.
 FEATURE_TABLES = {
     "Feedback": "FEEDBACK_ADDRESS=feedback@example.com to compile Send feedback in",
-    "TipJar": "TIP_LITE, TIP_PRO, TIP_MAX and TIP_ULTRA (com.example.andarium.tip.lite and so on) to compile Buy me tokens in",
-    "Review": "REVIEW_ID=id0000000000 to compile Review on the App Store in",
-    "StoreLink": "STORE_LINK_ID=id0000000000 to compile the App Store notice in",
     "FollowX": "FOLLOW_X_HANDLE=example_handle to compile Follow developer on X in",
 }
 
@@ -136,12 +124,10 @@ SYNC_SOURCES = {
     "Localizable": ("Andarium/Andarium/", "GuestHost/Sources/"),
     "JIT": ("Andarium/Andarium/",),
     "Feedback": ("Andarium/Andarium/",),
-    "TipJar": ("Andarium/Andarium/",),
-    "Review": ("Andarium/Andarium/",),
-    "StoreLink": ("Andarium/Andarium/",),
     "FollowX": ("Andarium/Andarium/",),
     "AppShortcuts": ("Andarium/Andarium/",),
     "AndariumCore": ("Andarium/AndariumCore/Sources/AndariumCore/",),
+    "GuestHostCore": ("GuestHost/Core/Sources/GuestHostCore/",),
 }
 
 # Names the interface never carries. A guest's apps are the guest's own; the
@@ -163,14 +149,14 @@ GOOGLE_NAMES = re.compile(
 GOOGLE_NOTICE_KEYS = {
     "Localizable": {
         "No Google apps",
-        "Google licenses its apps and Google Play services only to makers of certified devices. "
-        "Install apps from files you have; many work without them.",
+        "Google licenses them only to makers of certified devices. "
+        "Install apps from files; many work without them.",
     },
     "Feedback": {
         "Missing Google apps?",
         "Dismiss Google apps note",
-        "Google licenses its apps and Google Play services only to makers of certified devices. "
-        "Install apps from files you have; many work without them.",
+        "Google licenses them only to makers of certified devices. "
+        "Install apps from files; many work without them.",
     },
 }
 GOOGLE_NOTICE_NAMES = re.compile(r"Google Play(?: services|服务|服務|開発者サービス)|Google(?! ?[A-Z])")
@@ -297,15 +283,18 @@ def has_words(text: str) -> bool:
 
 def check_value(tag: str, language: str, key: str, source: str, forms: list[str], category: str | None,
                 value: str, allowed_identical: set[str], used_identical: set[str], problems: Problems,
-                notice: bool = False) -> None:
+                notice: bool = False, unformatted: bool = False) -> None:
     if category is not None and category not in PLURAL_CATEGORIES[language]:
         problems.add(tag, f"uses the plural category {category!r}, which {language} does not have")
     if names_google(value, notice):
         problems.add(tag, "names a Google product; no string of Andarium does")
-    problem = format_problem(source, value)
+    problem = None if unformatted else format_problem(source, value)
     if problem:
         problems.add(tag, problem)
-    if lone_percent(value):
+    if unformatted:
+        if "%%" in value:
+            problems.add(tag, "has `%%` in a table that is shown as written; write `%`")
+    elif lone_percent(value):
         problems.add(tag, "has a `%` that is not a format specifier; write `%%`")
     for term in RETIRED_TERMS[language]:
         if term in value:
@@ -340,12 +329,16 @@ def check_catalog(name: str, path: pathlib.Path, english_only: dict, problems: P
     allowed_identical = {entry["key"] for entry in english_only.get("identical", []) if entry.get("catalog") == name}
     used_identical: set[str] = set()
     keys = set(catalog.get("strings", {}))
+    unformatted = name in UNFORMATTED_TABLES
     for key, entry in catalog.get("strings", {}).items():
         label = f"{where}: {key!r}"
         notice = key in GOOGLE_NOTICE_KEYS.get(name, ())
         if names_google(key, notice):
             problems.add(label, "names a Google product; no string of Andarium does")
-        if lone_percent(key):
+        if unformatted:
+            if "%%" in key:
+                problems.add(label, "has `%%` in a table that is shown as written; write `%`")
+        elif lone_percent(key):
             problems.add(label, "has a `%` that is not a format specifier; write `%%`")
         if entry.get("extractionState") == "stale":
             problems.add(label, "is stale: no code uses it")
@@ -363,7 +356,7 @@ def check_catalog(name: str, path: pathlib.Path, english_only: dict, problems: P
                 if category is not None and category not in PLURAL_CATEGORIES[SOURCE_LANGUAGE]:
                     problems.add(label, f"English has the plural category {category!r}, which English does not use")
                 problem = format_problem(key, unit.get("value", ""))
-                if problem and SPECIFIER.search(key):
+                if problem and SPECIFIER.search(key) and not unformatted:
                     problems.add(f"{label} (en{place})", problem)
         source = source_text(key, english)
         forms = english_forms(key, english)
@@ -384,7 +377,7 @@ def check_catalog(name: str, path: pathlib.Path, english_only: dict, problems: P
                     problems.add(tag, "is empty")
                     continue
                 check_value(tag, language, key, source, forms, category, value, allowed_identical, used_identical, problems,
-                            notice)
+                            notice, unformatted)
             cases = plural_cases(localization)
             if cases and "other" not in cases:
                 problems.add(f"{label} ({language})", "has plural variations without 'other'")
@@ -413,8 +406,9 @@ def check_english_only(root: pathlib.Path, problems: Problems) -> dict:
 
 
 def check_english_texts(root: pathlib.Path, english_only: dict, all_keys: dict[str, set[str]], problems: Problems) -> None:
-    """The user-visible strings decided to stay English: each is still in its file, and none is translated."""
-    translated = set().union(*all_keys.values()) if all_keys else set()
+    """The user-visible strings decided to stay English: each is still in its file, and none is translated.
+    The notes' table holds the release notes' texts, which no code looks up, so it translates none of them."""
+    translated = set().union(*(keys for name, keys in all_keys.items() if name != "WhatsNew")) if all_keys else set()
     for entry in english_only.get("english", []):
         text = entry.get("text", "")
         source = root / entry.get("file", "")
@@ -426,8 +420,9 @@ def check_english_texts(root: pathlib.Path, english_only: dict, all_keys: dict[s
             problems.add(ENGLISH_ONLY, f"{text!r} is listed as staying English, and a catalog translates it")
 
 
-def application_permission_texts(root: pathlib.Path) -> dict[str, str]:
-    """INFOPLIST_KEY_NS*UsageDescription of the application target, from the project."""
+def application_permission_texts(root: pathlib.Path) -> dict[str, list[str]]:
+    """INFOPLIST_KEY_NS*UsageDescription of the application target, from the project: every text a key has, whether
+    it is set for every configuration or only for one (`[config=Debug]`)."""
     path = root / PROJECT
     if not path.is_file():
         return {}
@@ -439,10 +434,11 @@ def application_permission_texts(root: pathlib.Path) -> dict[str, str]:
         if name == APPLICATION_TARGET:
             end = markers[index + 1][0] if index + 1 < len(markers) else len(text)
             block = text[start:end]
-    return {
-        match["key"]: json.loads(f'"{match["value"]}"')
-        for match in re.finditer(r'"INFOPLIST_KEY_(?P<key>NS\w+UsageDescription)": "(?P<value>(?:[^"\\]|\\.)*)"', block)
-    }
+    texts: dict[str, list[str]] = {}
+    for match in re.finditer(
+            r'"INFOPLIST_KEY_(?P<key>NS\w+UsageDescription)(?:\[config=\w+\])?": "(?P<value>(?:[^"\\]|\\.)*)"', block):
+        texts.setdefault(match["key"], []).append(json.loads(f'"{match["value"]}"'))
+    return texts
 
 
 def check_info_plist(root: pathlib.Path, info_keys: set[str], problems: Problems) -> None:
@@ -451,20 +447,22 @@ def check_info_plist(root: pathlib.Path, info_keys: set[str], problems: Problems
     if not path.is_file():
         return
     catalog = read_json(path)
-    for key, value in expected.items():
+    for key, values in expected.items():
         entry = catalog.get("strings", {}).get(key)
         if entry is None:
             problems.add("InfoPlist.xcstrings", f"has no entry for {key}, the permission text of the project")
             continue
         english = entry.get("localizations", {}).get(SOURCE_LANGUAGE, {}).get("stringUnit", {}).get("value")
-        if english is not None and english != value:
-            problems.add("InfoPlist.xcstrings", f"{key} differs from the project's text; the catalog's English is {english!r}")
+        for value in values:
+            if english is not None and english != value:
+                problems.add(
+                    "InfoPlist.xcstrings", f"{key} differs from the project's text; the catalog's English is {english!r}")
     for key in sorted(info_keys - set(expected) - set(INFO_PLIST_NAMES)):
         problems.add("InfoPlist.xcstrings", f"{key} is not a permission text of the {APPLICATION_TARGET} target")
 
 
 def whats_new_texts(root: pathlib.Path, relative: str) -> set[str]:
-    """The notes of one track's file; none if it is missing (`check_whats_new` says so)."""
+    """The notes of a file; none if it is missing (`check_whats_new` says so)."""
     path = root / relative
     if not path.is_file():
         return set()
@@ -479,17 +477,14 @@ def whats_new_texts(root: pathlib.Path, relative: str) -> set[str]:
 
 
 def check_whats_new(root: pathlib.Path, keys: set[str], problems: Problems) -> None:
-    """The table holds the notes of both tracks: each has an entry, and every entry is a note of one."""
-    texts: set[str] = set()
-    for relative in WHATS_NEW:
-        if not (root / relative).is_file():
-            problems.add(relative, "is missing")
-        notes = whats_new_texts(root, relative)
-        texts |= notes
-        for text in sorted(notes - keys):
-            problems.add("WhatsNew.xcstrings", f"has no entry for the note {text!r} of {relative}")
+    """The table holds the notes: each has an entry, and every entry is a note."""
+    if not (root / WHATS_NEW).is_file():
+        problems.add(WHATS_NEW, "is missing")
+    texts = whats_new_texts(root, WHATS_NEW)
+    for text in sorted(texts - keys):
+        problems.add("WhatsNew.xcstrings", f"has no entry for the note {text!r} of {WHATS_NEW}")
     for key in sorted(keys - texts):
-        problems.add("WhatsNew.xcstrings", f"{key!r} is no note of {' or '.join(WHATS_NEW)}")
+        problems.add("WhatsNew.xcstrings", f"{key!r} is no note of {WHATS_NEW}")
 
 
 def check(root: pathlib.Path) -> list[str]:
@@ -548,17 +543,33 @@ def extracted_tables(files: list[pathlib.Path]) -> set[str]:
     return tables
 
 
-def sync(root: pathlib.Path, directories: list[pathlib.Path], check_only: bool, app_store: bool = False) -> list[str]:
+def empty_keys(files: list[pathlib.Path], root: pathlib.Path) -> list[str]:
+    """Where the compiler extracted a key of no text, as `path:line`. A title written as a literal "" (a TextField's
+    or a Text's) is one: it is nothing to translate, and a sync would add it to the catalog."""
+    found: set[str] = set()
+    for file in files:
+        try:
+            data = json.loads(file.read_text(encoding="utf-8"))
+            source = pathlib.Path(data.get("source", "")).resolve().relative_to(root.resolve())
+        except (OSError, ValueError):
+            continue
+        for entries in data.get("tables", {}).values():
+            found.update(f"{source}:{entry.get('location', {}).get('startingLine', 0)}" for entry in entries if entry.get("key") == "")
+    return sorted(found)
+
+
+def sync(root: pathlib.Path, directories: list[pathlib.Path], check_only: bool) -> list[str]:
     files = stringsdata_files(directories)
     parts = partition(files, root)
     problems = Problems()
-    if app_store:
-        # The App Store build carries no JIT text: nothing of the JIT table may have been compiled into it.
-        if "JIT" in extracted_tables(files):
-            problems.add("JIT", "has strings in an App Store build, which carries no JIT text")
-        parts["JIT"] = []
     if not any(parts.values()):
         problems.add("sync", "no .stringsdata of the application or the package found: build with SWIFT_EMIT_LOC_STRINGS=YES first")
+        return problems.items
+    empties = empty_keys([file for data in parts.values() for file in data], root)
+    if empties:
+        # Nothing is synced, so that no catalog gets the empty key.
+        problems.add("sync", f"the code extracts an empty string key at {', '.join(empties)}: write that title without a "
+                     'literal "" (a label closure with Text(verbatim: "")) so no empty key reaches a catalog')
         return problems.items
     # A feature is compiled in where the build names its receiver, identifiers or page: without its strings the
     # catalog cannot be compared.
@@ -566,8 +577,7 @@ def sync(root: pathlib.Path, directories: list[pathlib.Path], check_only: bool, 
     for table, arrangement in FEATURE_TABLES.items():
         if table not in extracted:
             parts[table] = []
-            if not app_store:
-                problems.add(table, f"has no extracted strings: build with {arrangement}")
+            problems.add(table, f"has no extracted strings: build with {arrangement}")
     with tempfile.TemporaryDirectory() as scratch:
         for name, data in parts.items():
             if not data:
@@ -588,11 +598,6 @@ def sync(root: pathlib.Path, directories: list[pathlib.Path], check_only: bool, 
                 added = sorted(set(after) - set(before))
                 removed = sorted(set(before) - set(after))
                 changed = sorted(key for key in set(before) & set(after) if before[key] != after[key])
-                if app_store:
-                    # The catalogs hold the keys of code this build compiled out: only a key it lacks is a defect.
-                    removed, changed = [], []
-                    if not added:
-                        continue
                 problems.add(
                     name,
                     f"is out of step with the code: {len(added)} to add {added[:5]}, {len(removed)} to remove {removed[:5]}, "
@@ -611,16 +616,12 @@ def main(argv: list[str] | None = None) -> int:
     sync_parser = commands.add_parser("sync", parents=[common], help="merge the compiler's extracted strings into the catalogs")
     sync_parser.add_argument("--stringsdata", type=pathlib.Path, action="append", required=True, metavar="DIR")
     sync_parser.add_argument("--check", action="store_true", help="change nothing; fail when a catalog would change")
-    sync_parser.add_argument("--app-store", action="store_true",
-                             help="the output is an App Store build's: no JIT table, and only a missing key fails (needs --check)")
     args = parser.parse_args(argv)
     if args.command == "check":
         problems = check(args.root)
         what = "the String Catalogs are complete"
     else:
-        if args.app_store and not args.check:
-            parser.error("--app-store only checks: give --check")
-        problems = sync(args.root, args.stringsdata, args.check, args.app_store)
+        problems = sync(args.root, args.stringsdata, args.check)
         what = "the String Catalogs match the code" if args.check else "the String Catalogs are updated"
     for problem in problems:
         print(f"localization.py: {problem}", file=sys.stderr)

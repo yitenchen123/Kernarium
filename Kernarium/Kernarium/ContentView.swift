@@ -10,11 +10,7 @@ struct ContentView: View {
     @StateObject private var serialConsole = SerialConsoleController()
     @ObservedObject private var launcher = EmulatorLauncher.shared
     @ObservedObject private var backgroundSession = BackgroundSession.shared
-    @ObservedObject private var backgroundJob = BackgroundJob.shared
     @ObservedObject private var spacePause = GuestSpacePause.shared
-    /// Whether the running guest chose the keep-running mode, which is what
-    /// offers the button that starts its job.
-    @State private var keepRunningChosen = false
     @State private var guestViewMode = GuestViewMode.defaultMode
     /// Whether the framebuffer holds the keyboard. Only the framebuffer
     /// mode sets it; the serial console's keyboard is its terminal's focus.
@@ -29,7 +25,7 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .trailing) {
             ZStack {
-                GuestPictureInPictureAnchor()
+                GuestPictureInPictureAnchor(window: .shared)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
 
@@ -53,8 +49,12 @@ struct ContentView: View {
                     .accessibilityHidden(guestViewMode != .serialConsole)
 
                 if let refusal = launcher.memoryRefusal {
-                    MemoryRefusalNotice(reason: refusal)
-                        .padding()
+                    MemoryRefusalNotice(
+                        reason: refusal,
+                        sizesOffered: EmulatorConfiguration
+                            .guestMemoryCeilingMiB > 0
+                    )
+                    .padding()
                 } else if let shortage = launcher.startShortage {
                     StartShortageNotice(shortage: shortage) {
                         launcher.retryStart()
@@ -64,7 +64,8 @@ struct ContentView: View {
                     GuestEndedNotice(
                         end: GuestRunEnd(
                             result: result,
-                            requested: launcher.stopRequested
+                            requested: launcher.stopRequested,
+                            memoryMiB: launcher.runMemoryMiB
                         )
                     )
                         .padding()
@@ -156,7 +157,6 @@ struct ContentView: View {
             )
         ) { _ in
             GuestPictureInPicture.shared.refresh()
-            refreshKeepRunning()
         }
         .onChange(of: spacePause.pause != nil) { _, paused in
             // The screen over the guest says why it is paused, and a sheet
@@ -168,8 +168,6 @@ struct ContentView: View {
         }
         .onChange(of: launcher.phase) { _, phase in
             GuestPictureInPicture.shared.guestRunningChanged(phase == .running)
-            refreshKeepRunning()
-            if phase == .running { startJobIfAutomationAsked() }
             // Nothing is left to type into, and the keyboard would cover
             // the notice.
             guard case .ended = phase else { return }
@@ -188,70 +186,10 @@ struct ContentView: View {
     private var floatingButtonsContent: some View {
         VStack(alignment: .trailing, spacing: FloatingControlMetrics.spacing) {
             settingsButton
-            if keepRunningChosen && launcher.phase == .running {
-                keepRunningButton
-            }
             displayModeButton
             keyboardButton
             specialKeysRow
         }
-    }
-
-    /// Starts, or stops, the job that keeps the guest running once the user
-    /// leaves Kernarium. iOS wants such a job to follow the user's own action,
-    /// so it never starts by itself.
-    private var keepRunningButton: some View {
-        floatingIconButton(
-            systemName: backgroundJob.isRunning ? "stop.circle" : "timer",
-            accessibilityLabel: keepRunningLabel,
-            identifier: "backgroundJobButton"
-        ) {
-            if backgroundJob.state == .idle {
-                startKeepRunningJob()
-            } else {
-                backgroundJob.cancel()
-            }
-        }
-    }
-
-    /// Submits the job for the running guest, as the button does.
-    private func startKeepRunningJob() {
-        guard let guest = launcher.runningGuestName else { return }
-        backgroundJob.start(
-            limitMinutes: BackgroundSettings().limitMinutes(forGuest: guest),
-            guestName: (guest as NSString).deletingPathExtension
-        )
-    }
-
-    /// An automation launch can ask for the job as the guest starts, the one
-    /// request iOS accepts while the application is in front, so a driver
-    /// without the UI automation host can reach a guest that runs behind it.
-    /// Only a runtime built for automation answers yes, and only a guest in
-    /// the keep-running mode takes a job.
-    private func startJobIfAutomationAsked() {
-        guard BackgroundJob.startsWithGuest(
-            asked: kernarium_runtime_loader_automation_job_at_start() != 0,
-            mode: keepRunningChosen ? .keepRunning : .off,
-            state: backgroundJob.state
-        ) else { return }
-        print("Kernarium: automation starts the background job")
-        startKeepRunningJob()
-    }
-
-    private var keepRunningLabel: String {
-        switch backgroundJob.state {
-        case .idle: "Keep the guest running in the background"
-        case .submitted: "Starting to keep the guest running"
-        case .running: "Stop keeping the guest running"
-        }
-    }
-
-    private func refreshKeepRunning() {
-        let mode = launcher.runningGuestName.map {
-            BackgroundSettings().mode(forGuest: $0)
-        } ?? .off
-        keepRunningChosen = mode == .keepRunning
-        backgroundJob.reconcile(mode: mode)
     }
 
     private var displayModeButton: some View {
@@ -401,8 +339,17 @@ struct GuestRunEnd: Equatable {
     /// leaves a process another run may start in, and the person who asked for
     /// the stop did not meet an error.
     var requested = false
+    /// The guest memory the run asked for, in MiB, where it is known.
+    var memoryMiB: Int?
 
     private var shutDown: Bool { result == 0 || requested }
+
+    /// Whether the settings offer a size below the run's, so that choosing a
+    /// smaller one can be done. A size not known is taken to be above them.
+    private var canLowerMemory: Bool {
+        guard let memoryMiB else { return true }
+        return memoryMiB > EmulatorConfiguration.guestMemoryRangeMiB.lowerBound
+    }
 
     /// The runtime stopped a guest that restarted itself again and again
     /// within seconds of booting. A guest that restarts once in a while is
@@ -411,17 +358,31 @@ struct GuestRunEnd: Equatable {
         result == Int32(KERNARIUM_RUNTIME_RESULT_RESTART_LOOP)
     }
 
+    /// The host would not map the guest's memory: nothing started, and a
+    /// smaller size does.
+    var hostRefusedMemory: Bool {
+        result == Int32(KERNARIUM_RUNTIME_RESULT_MEMORY_REFUSED) && !requested
+    }
+
     var title: String {
+        if hostRefusedMemory { return "The virtual machine can\u{2019}t start" }
         if restartedInALoop { return "Guest kept restarting" }
         return shutDown ? "Guest shut down" : "Guest stopped with an error"
     }
 
     var message: String {
         let relaunch = "Relaunch Kernarium to start it again."
+        if hostRefusedMemory {
+            let cause = "This device couldn\u{2019}t give it the memory it " +
+                "asked for. "
+            return canLowerMemory
+                ? cause + "Choose a smaller size in Emulator settings, then " +
+                    "relaunch Kernarium."
+                : cause + relaunch
+        }
         if restartedInALoop {
-            return "The guest restarted itself again and again within " +
-                "seconds of booting, so Kernarium stopped booting it. " +
-                relaunch
+            return "Kernarium stopped booting it. Relaunch Kernarium to try " +
+                "again."
         }
         return shutDown
             ? relaunch
@@ -429,6 +390,7 @@ struct GuestRunEnd: Equatable {
     }
 
     var systemName: String {
+        if hostRefusedMemory { return "memorychip" }
         if restartedInALoop { return "arrow.trianglehead.2.clockwise.rotate.90" }
         return shutDown ? "power" : "exclamationmark.triangle"
     }
@@ -457,17 +419,32 @@ private struct GuestEndedNotice: View {
 /// host's limit shrank, brings it.
 private struct MemoryRefusalNotice: View {
     let reason: String
+    /// Whether the settings offer a size to choose: false where the process
+    /// has no room for any virtual machine.
+    let sizesOffered: Bool
 
     var body: some View {
         GuestNoticeCard(
             systemName: "memorychip",
             title: "The virtual machine can\u{2019}t start",
-            message: reason + ". Choose another size in Emulator " +
-                "settings and relaunch Kernarium.",
+            message: MemoryRefusalText.message(
+                reason: reason, sizesOffered: sizesOffered),
             messageStyle: .primary
         )
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("memoryRefusalNotice")
+    }
+}
+
+/// What the notice for a refused size says: the reason, and where the settings
+/// offer a size, to choose another and relaunch. Where none is offered the
+/// reason stands alone.
+enum MemoryRefusalText {
+    static func message(reason: String, sizesOffered: Bool) -> String {
+        sizesOffered
+            ? reason + ". Choose another size in Emulator settings and " +
+                "relaunch Kernarium."
+            : reason + "."
     }
 }
 
@@ -540,12 +517,11 @@ struct GPUBudgetWarning: Equatable {
     var title: String { "Memory may run short" }
 
     var message: String {
-        "The system lets Kernarium use \(limitMiB) MiB. After the guest's " +
-            "\(guestMemoryMiB) MiB and what the emulator keeps beside it, " +
-            "\(availableMiB) MiB are left for graphics, and graphics are " +
-            "given \(floorMiB) MiB at least. The guest starts anyway, and " +
-            "the system is likely to end Kernarium. Giving the guest less " +
-            "memory in Emulator settings avoids it."
+        "iOS lets Kernarium use \(limitMiB) MiB. After the guest\u{2019}s " +
+            "\(guestMemoryMiB) MiB and the emulator, only \(availableMiB) " +
+            "MiB is left for graphics, which take at least \(floorMiB) MiB, " +
+            "so iOS may end Kernarium. Give the guest less memory in " +
+            "Emulator settings."
     }
 
     var systemName: String { "exclamationmark.triangle" }
@@ -880,9 +856,6 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     )
 
     private let configuration: EmulatorConfiguration
-    /// The job that keeps the guest running in the background, which ends
-    /// with the run.
-    private let job: BackgroundJob
     @Published private(set) var phase = GuestRunPhase.idle
     /// Whether the guest is between two boots.
     @Published private(set) var restarting = false
@@ -903,6 +876,8 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// The application asked the run to stop, which is how a run the person
     /// ended ends.
     private(set) var stopRequested = false
+    /// The guest memory the run in hand asked for, in MiB.
+    private(set) var runMemoryMiB: Int?
     private var thermalObserver: NSObjectProtocol?
     /// The host's stop of the run in hand, from when it begins until its
     /// thread has returned (`RunStop`).
@@ -923,10 +898,9 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// Kernarium's one switch: native, or one guest pixel to a point.
     var displayScale: GuestDisplayScale { configuration.retinaMode ? .native : .points }
 
-    /// The unit tests make launchers of their own, with a job of their own.
+    /// The unit tests make launchers of their own.
     init(
         configuration: EmulatorConfiguration,
-        job: BackgroundJob? = nil,
         freeSpace: @escaping @Sendable () -> UInt64 = {
             SpaceHarness.current.freeSpace()
         },
@@ -935,7 +909,6 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         stopRuntime: GuestStopDelivery.Runtime = .loader
     ) {
         self.configuration = configuration
-        self.job = job ?? .shared
         self.freeSpace = freeSpace
         self.space = space
         self.deliverStop = deliverStop ?? {
@@ -1049,6 +1022,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         ) == 0 {
             gpuBudgetWarning = GPUBudgetWarning(plan: plan)
         }
+        runMemoryMiB = configuration.guestMemoryMiB
         let stop = runBegan()
         let size = GuestInputCoordinateSpace.boundedDisplaySize(
             geometry.pixelSize
@@ -1178,10 +1152,6 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         phase = .ended(result: result)
         UIApplication.shared.isIdleTimerDisabled = false
         print("Kernarium: runtime returned \(result)")
-        // The job keeps a guest running in the background. A guest whose run
-        // is over has nothing left to keep, whichever way it ended, and a job
-        // that went on would hold the application alive for no reason.
-        job.guestRunEnded(result: result)
     }
 
     /// The application ends the run, as the screen closing does and Shut down

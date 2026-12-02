@@ -19,6 +19,7 @@ __import__("sys").dont_write_bytecode = True
 
 import atexit
 import hashlib
+import importlib.util
 import json
 import pathlib
 import shutil
@@ -26,8 +27,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPOSITORY = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPOSITORY / "tests/tooling/android"))
+sys.path.insert(0, str(REPOSITORY / "tests/tooling/arm64"))
+sys.path.insert(0, str(REPOSITORY / "tools/aot"))
+sys.path.insert(0, str(REPOSITORY / "Andarium/scripts"))
+import magisk_fixture  # noqa: E402
+import release_artifact  # noqa: E402
+import runtime_release_identity  # noqa: E402
+# The scripted artifacts of the artifact tool's own tests: a blob of the layout the tool verifies.
+import test_aot_release_artifact as artifact_fixtures  # noqa: E402
+
 SCRIPT = REPOSITORY / "Andarium/scripts/stage-system-image.py"
 PACKAGER = REPOSITORY / "Kernarium/scripts/package-ios-frameworks.sh"
 DISK_FIXTURE = REPOSITORY / "tests/support/android/android_release_fixture.py"
@@ -164,8 +176,11 @@ def make_checkout(
     family: str = FAMILY, git: bool = False,
 ) -> Checkout:
     for relative in (
-        "Andarium/scripts/stage-system-image.py", "kernel/common/artifacts/contract_checks.py",
-        "android/lineage-24/tools/ubd-disk.py",
+        "Andarium/scripts/stage-system-image.py", "Andarium/scripts/runtime_release_identity.py",
+        "tools/aot/release_artifact.py",
+        "kernel/common/artifacts/contract_checks.py",
+        "android/lineage-24/tools/ubd-disk.py", "android/lineage-24/tools/verify-magisk-boot.py",
+        "android/lineage-24/tools/magisk_image.py", "android/lineage-24/tools/android_image.py",
     ):
         (root / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(REPOSITORY / relative, root / relative)
@@ -361,7 +376,7 @@ class UnsignedProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for needle in (
             f"staged UNSIGNED PROOF {FAMILY} {PROOF_ID}",
-            "developer build only", "AppStore or TestFlight build refuses it",
+            "developer build only", "a Release archive refuses it",
             "only on a fresh or isolated guest instance (ANDARIUM_GUEST_INSTANCE=<name>)",
             "a guest with data of another system cannot start until Erase virtual machine",
             "a guest made from this proof cannot start another system",
@@ -574,6 +589,612 @@ class UnsignedProofTests(unittest.TestCase):
         self.assertEqual(result.stdout, f"staged {FAMILY} {RELEASE_ID}: {self.output}\n")
         self.assertEqual((self.output / "release-manifest.json").read_bytes(), (release / "release-manifest.json").read_bytes())
         self.assertNotIn("proof_staging", (self.output / "release-manifest.json").read_text())
+
+
+def sha256_of_file(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_artifact(directory: pathlib.Path, identity: dict) -> pathlib.Path:
+    """A directory with the part of an artifact that names its release and nothing
+    else: what `release_artifact.py build` records of the release it is made from."""
+    directory.mkdir(parents=True)
+    (directory / "artifact.json").write_text(json.dumps({"release": identity}))
+    return directory
+
+
+def real_artifact(directory: pathlib.Path, release: pathlib.Path) -> pathlib.Path:
+    """An artifact of the artifact tool's layout made from `release` (a scripted
+    blob; the tool's own verification accepts it), as `build --release` makes one."""
+    tree = artifact_fixtures.make_tree(directory.parent / f"{directory.name}-tree")
+    release_id = json.loads((release / "release-manifest.json").read_text())["release_id"]
+    artifact_fixtures.make_artifact(directory, tree, release, release_id=release_id)
+    return directory
+
+
+class ProofKeepsItsArtifactTests(unittest.TestCase):
+    """A staged unsigned proof is the release the artifact made from the proof is bound to.
+
+    The artifact tool binds an artifact to the digest of the proof directory's own manifest.
+    Staging rewrites that manifest, so the staged file's digest is not the artifact's. When the
+    proof as built commits to its system disk and staging verified the disk against it, the
+    staged manifest records the digest of the manifest it was staged from, and the launcher
+    accepts a blob that names either that digest or the staged file's own. The binding itself
+    stays: nothing but the proof (as built, or as staged) has its identity."""
+
+    def setUp(self):
+        self._scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self._scratch.cleanup)
+        self.root = pathlib.Path(self._scratch.name)
+        self.output = self.root / "out/andarium-system"
+
+    def stage(self, proof, output=None, *extra):
+        return run("--release", str(proof), "--unsigned-proof", "--output", str(output or self.output), *extra)
+
+    def staged_proof(self, **keywords):
+        proof = make_proof(self.root / "proofs", **keywords)
+        result = self.stage(proof)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return proof, result
+
+    def test_the_staged_proof_has_both_identities_an_artifact_of_it_can_bind(self):
+        proof, _ = self.staged_proof()
+        built = release_artifact.release_identity(proof)
+        staged = runtime_release_identity.read_identity(self.output)
+        for key in runtime_release_identity.RELEASE_KEYS[::2]:
+            self.assertEqual(staged[key], built[key], key)
+        self.assertEqual(staged[runtime_release_identity.AS_BUILT_KEY], built["release_manifest_sha256"])
+        self.assertEqual(staged["release_manifest_sha256"], sha256_of_file(self.output / "release-manifest.json"))
+        self.assertNotEqual(staged["release_manifest_sha256"], built["release_manifest_sha256"])
+        self.assertEqual(runtime_release_identity.differing(staged, built), [])
+
+    def test_the_artifact_of_the_staged_bytes_matches_as_it_did_before(self):
+        _, _ = self.staged_proof()
+        staged = runtime_release_identity.read_identity(self.output)
+        by_its_bytes = release_artifact.release_identity(self.output)
+        self.assertEqual(runtime_release_identity.differing(staged, by_its_bytes), [])
+
+    def test_an_artifact_of_a_third_manifest_does_not_match(self):
+        proof, _ = self.staged_proof()
+        other = make_proof(self.root / "others", set_path("android", "build_number", value=30))
+        staged = runtime_release_identity.read_identity(self.output)
+        built = release_artifact.release_identity(other)
+        self.assertNotIn(built["release_manifest_sha256"], runtime_release_identity.manifest_digests(staged))
+        self.assertEqual(runtime_release_identity.differing(staged, built), ["release_manifest_sha256"])
+
+    def test_the_staged_file_is_not_what_the_artifact_of_the_proof_binds(self):
+        # Why the manifest records the digest: the staged file is another file.
+        proof, _ = self.staged_proof()
+        built = release_artifact.release_identity(proof)
+        by_its_bytes = release_artifact.release_identity(self.output)
+        self.assertNotEqual(by_its_bytes["release_manifest_sha256"], built["release_manifest_sha256"])
+        recorded = json.loads((self.output / "release-manifest.json").read_text())["proof_staging"]
+        self.assertEqual(recorded["original_manifest_sha256"], built["release_manifest_sha256"])
+
+    def test_an_artifact_of_another_system_or_id_does_not_match(self):
+        self.staged_proof()
+        staged = runtime_release_identity.read_identity(self.output)
+        for key, other in (("system_partition_sha256", "e" * 64), ("release_id", "unsigned-proof-ff2")):
+            with self.subTest(key=key):
+                bound = {**staged, key: other}
+                self.assertEqual(runtime_release_identity.differing(staged, bound), [key])
+
+    def test_a_proof_that_does_not_commit_to_its_disk_is_named_by_its_own_bytes_alone(self):
+        # Nothing ties its staged disk to the proof as built: a statement of the as-built
+        # digest would name an artifact for an image the proof never committed to.
+        proof, result = self.staged_proof(digest=False)
+        staged = json.loads((self.output / "release-manifest.json").read_text())
+        self.assertNotIn("original_manifest_sha256", staged["proof_staging"])
+        identity = runtime_release_identity.read_identity(self.output)
+        self.assertIsNone(identity[runtime_release_identity.AS_BUILT_KEY])
+        built = release_artifact.release_identity(proof)
+        self.assertEqual(runtime_release_identity.differing(identity, built), ["release_manifest_sha256"])
+        self.assertEqual(runtime_release_identity.differing(identity, release_artifact.release_identity(self.output)), [])
+        self.assertIn("records no digest of its system disk", result.stdout)
+
+    def test_a_proof_whose_disk_is_not_the_one_it_committed_to_is_not_staged(self):
+        # The manifest as built, the layout and the producer's digest all stand; the vendor image changed.
+        def alter_vendor(directory, _manifest):
+            layout = json.loads((directory / "guest/partition-layout.json").read_text())
+            vendor = next(item for item in layout["system_disk"]["partitions"] if item["name"] == "vendor")
+            disk = directory / "guest/system.img"
+            data = bytearray(disk.read_bytes())
+            data[vendor["start_bytes"] + 11] ^= 0x5A
+            disk.write_bytes(bytes(data))
+        proof = make_proof(self.root / "altered", alter_vendor)
+        result = self.stage(proof)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_the_commitment_is_the_producers_and_it_must_be_the_layouts(self):
+        proof = make_proof(self.root / "wrong", set_path("producer", "system_disk_sha256", value="1" * 64))
+        result = self.stage(proof)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("producer recorded", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_an_accepted_release_stages_byte_identically_and_is_named_by_its_own_bytes(self):
+        release = make_release(self.root / "releases")
+        result = run("--release", str(release), "--output", str(self.output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.output / "release-manifest.json").read_bytes(), (release / "release-manifest.json").read_bytes())
+        # The release fixture's layout carries no partition list; give it the template's.
+        shutil.copy(proof_template() / "guest/partition-layout.json", self.output / "guest/partition-layout.json")
+        identity = runtime_release_identity.read_identity(self.output)
+        self.assertEqual(identity["release_manifest_sha256"], sha256_of_file(release / "release-manifest.json"))
+        self.assertIsNone(identity[runtime_release_identity.AS_BUILT_KEY])
+
+    def test_a_proof_that_staging_already_completed_is_not_staged_again(self):
+        # Its manifest is not the one an artifact is made from; the digest recorded would be a lie.
+        self.staged_proof()
+        again = self.stage(self.root / "out/andarium-system", self.root / "out/again")
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn("staging already completed", again.stderr)
+        self.assertFalse((self.root / "out/again").exists())
+
+    def test_the_output_names_both_digests_the_proof_is_named_by(self):
+        proof, result = self.staged_proof()
+        self.assertIn(f"sha256 {sha256_of_file(proof / 'release-manifest.json')[:12]}", result.stdout)
+        self.assertIn("or from this staged directory", result.stdout)
+
+    def test_an_artifact_made_from_the_proof_as_built_is_accepted_at_staging(self):
+        proof = make_proof(self.root / "proofs")
+        artifact = real_artifact(self.root / "artifact", proof)
+        result = self.stage(proof, None, "--aot-artifact", str(artifact))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.output / "release-manifest.json").is_file())
+
+    def test_an_artifact_made_from_the_staged_directory_is_accepted_at_staging(self):
+        proof, _ = self.staged_proof()
+        artifact = real_artifact(self.root / "artifact", self.output)
+        result = self.stage(proof, self.root / "out2", "--aot-artifact", str(artifact))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_an_artifact_made_from_another_release_stops_the_staging(self):
+        proof = make_proof(self.root / "proofs")
+        other = make_proof(self.root / "others", set_path("android", "build_number", value=30))
+        artifact = real_artifact(self.root / "artifact-other", other)
+        output = self.root / "out-other"
+        result = self.stage(proof, output, "--aot-artifact", str(artifact))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("was not made from the system being staged", result.stderr)
+        self.assertIn(f"release_manifest_sha256 (artifact {sha256_of_file(other / 'release-manifest.json')[:12]}, staged ",
+                      result.stderr)
+        self.assertIn(" or ", result.stderr.split("staged ", 1)[1])
+        self.assertFalse(output.exists(), "a refused staging left a staged system")
+
+    def test_an_artifact_of_another_system_or_id_stops_the_staging(self):
+        proof = make_proof(self.root / "proofs")
+        for key, edit in (
+            ("release_id", lambda directory, manifest: manifest.update(release_id="unsigned-proof-ff2",
+                                                                      producer={**manifest["producer"],
+                                                                                "proof_for_release_id": "ff2"})),
+            ("system_partition_sha256", lambda directory, manifest: rewrite_layout(
+                directory, lambda layout: layout["system_disk"]["partitions"][2].update(sha256="c" * 64))),
+        ):
+            with self.subTest(key=key):
+                other = make_proof(self.root / f"other-{key}", edit)
+                artifact = real_artifact(self.root / f"artifact-{key}", other)
+                output = self.root / f"out-{key}"
+                result = self.stage(proof, output, "--aot-artifact", str(artifact))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(key, result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_a_folder_that_holds_only_artifact_json_is_refused(self):
+        proof = make_proof(self.root / "proofs")
+        bound = release_artifact.release_identity(proof)
+        artifact = write_artifact(self.root / "artifact", {key: bound[key] for key in runtime_release_identity.RELEASE_KEYS})
+        result = self.stage(proof, None, "--aot-artifact", str(artifact))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot compare the AOT artifact", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_a_blob_that_names_another_release_than_its_description_is_refused(self):
+        proof = make_proof(self.root / "proofs")
+        artifact = real_artifact(self.root / "artifact", proof)
+        blob = bytearray((artifact / "blob.bin").read_bytes())
+        at = release_artifact.BLOB_MANIFEST_SHA256_OFFSET
+        blob[at] ^= 0xFF
+        (artifact / "blob.bin").write_bytes(bytes(blob))
+        description = json.loads((artifact / "artifact.json").read_text())
+        description["blob"]["sha256"] = hashlib.sha256(bytes(blob)).hexdigest()
+        (artifact / "artifact.json").write_text(json.dumps(description))
+        result = self.stage(proof, None, "--aot-artifact", str(artifact))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot compare the AOT artifact", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_a_missing_or_unreadable_artifact_stops_the_staging(self):
+        proof = make_proof(self.root / "proofs")
+        result = self.stage(proof, None, "--aot-artifact", str(self.root / "nowhere"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot compare the AOT artifact", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_a_refused_artifact_leaves_what_was_staged_before(self):
+        good = make_proof(self.root / "good")
+        self.assertEqual(self.stage(good).returncode, 0)
+        before = (self.output / "release-manifest.json").read_bytes()
+        other = real_artifact(self.root / "artifact", make_proof(self.root / "others", set_path("android", "build_number", value=30)))
+        self.assertNotEqual(self.stage(good, None, "--aot-artifact", str(other)).returncode, 0)
+        self.assertEqual((self.output / "release-manifest.json").read_bytes(), before)
+
+
+ROOT_DIRECTORY = "root"
+
+
+def rooted_release(root: pathlib.Path, *, proof: bool = False, edit=None) -> pathlib.Path:
+    """A release (or an unsigned proof) with Magisk root files, on a real small disk.
+
+    The disk is what the tracked disk policy assembles with the synthetic stock
+    init_boot of the Magisk fixtures in its init_boot partition; root/ holds the
+    synthetic patch of it and the synthetic APK, and the manifest's root record is
+    written here by hand. `edit(directory, manifest)` changes the release before
+    the manifest is written."""
+    magisk_fixture.configure(REPOSITORY)
+    work = root / "rooted-work"
+    (work / "synthetic").mkdir(parents=True)
+    synthetic = magisk_fixture.Fixture(work / "synthetic")
+    shutil.copytree(proof_template().parent / "images", work / "images")
+    (work / "images/init_boot.img").write_bytes(synthetic.stock_image)
+    release = root / (PROOF_DIRECTORY if proof else DIRECTORY)
+    subprocess.run(
+        [sys.executable, "-B", str(REPOSITORY / "android/lineage-24/tools/ubd-disk.py"), "assemble",
+         "--policy", str(REPOSITORY / "android/lineage-24/support/image/disk-policy.json"),
+         "--images-dir", str(work / "images"), "--output-dir", str(release / "guest")],
+        check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    (release / "boot").mkdir()
+    (release / "boot/kernel-command-line.txt").write_text("init=/init console=ttyS0\n")
+    (release / ROOT_DIRECTORY).mkdir()
+    patched = synthetic.patched_reference()
+    apk = synthetic.apk(script=magisk_fixture.patch_script()).read_bytes()
+    (release / "root/init_boot-magisk.img").write_bytes(patched)
+    (release / f"root/Magisk-{magisk_fixture.TEST_VERSION}.apk").write_bytes(apk)
+    record = {
+        "magisk": {"name": "Magisk", "version_name": magisk_fixture.TEST_VERSION,
+                   "version_code": magisk_fixture.TEST_VERSION_CODE},
+        "apk": {"path": f"root/Magisk-{magisk_fixture.TEST_VERSION}.apk",
+                "sha256": hashlib.sha256(apk).hexdigest(), "size": len(apk)},
+        "boot_image": {"path": "root/init_boot-magisk.img", "sha256": hashlib.sha256(patched).hexdigest(),
+                      "size": len(patched), "stock_init_boot_sha256": hashlib.sha256(synthetic.stock_image).hexdigest(),
+                      "stock_init_boot_sha1": hashlib.sha1(synthetic.stock_image).hexdigest()},
+    }
+    layout = json.loads((release / "guest/partition-layout.json").read_text())
+    if proof:
+        manifest = proof_manifest(layout["system_disk"]["sha256"])
+    else:
+        sizes = {name: (release / name).stat().st_size for name in (
+            "boot/kernel-command-line.txt", "guest/partition-layout.json", "guest/system.img")}
+        manifest = {
+            "acceptance": "accepted", "android": {"major": 17},
+            "kernel": {"page_size": 4096, "release": "6.18.54-gabc"}, "product_family": FAMILY,
+            "release_id": RELEASE_ID, "schema_version": 8,
+            "inventory": [
+                {"path": "boot/kernel-command-line.txt", "role": "kernel-command-line",
+                 "size": sizes["boot/kernel-command-line.txt"]},
+                {"path": "guest/partition-layout.json", "role": "partition-layout",
+                 "size": sizes["guest/partition-layout.json"]},
+                {"path": "guest/system.img", "role": "system-disk", "size": sizes["guest/system.img"]},
+            ],
+        }
+    manifest["root"] = record
+    if edit is not None:
+        edit(release, manifest)
+    (release / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return release
+
+
+def flip_a_vendor_byte(directory: pathlib.Path) -> None:
+    """Changes the vendor image inside the system disk, as a rebuild that keeps the GPT and
+    the system partition would; the layout and the manifest stand."""
+    layout = json.loads((directory / "guest/partition-layout.json").read_text())
+    vendor = next(item for item in layout["system_disk"]["partitions"] if item["name"] == "vendor")
+    disk = directory / "guest/system.img"
+    data = bytearray(disk.read_bytes())
+    data[vendor["start_bytes"] + 11] ^= 0x5A
+    disk.write_bytes(bytes(data))
+
+
+class StagedDiskIsThePublishedDiskTests(unittest.TestCase):
+    """What staging verifies is what it publishes. The proof's disk is hashed and verified on
+    the copy in the scratch output, before the output is replaced, and the as-built digest is
+    recorded from that verification alone: a rebuild that replaces the source disk while
+    staging runs cannot get a disk staged that nothing verified."""
+
+    def setUp(self):
+        self._scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self._scratch.cleanup)
+        self.root = pathlib.Path(self._scratch.name)
+        self.output = self.root / "out/andarium-system"
+        spec = importlib.util.spec_from_file_location("stage_published_disk", SCRIPT)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.proof = make_proof(self.root / "proofs")
+
+    def stage(self, proof=None):
+        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.module.main(["--release", str(proof or self.proof), "--unsigned-proof", "--output", str(self.output)])
+
+    def swapping(self, when: str):
+        """A copy that changes the source disk just before ("before") or just after ("after")
+        it is copied: the moment a rebuild replaces the file."""
+        real_copy = self.module.copy
+        proof = self.proof
+
+        def copy(source, destination):
+            if source.name == "system.img" and when == "before":
+                flip_a_vendor_byte(proof)
+            real_copy(source, destination)
+            if source.name == "system.img" and when == "after":
+                flip_a_vendor_byte(proof)
+        return mock.patch.object(self.module, "copy", copy)
+
+    def published(self) -> dict:
+        return json.loads((self.output / "release-manifest.json").read_text())
+
+    def test_a_disk_replaced_between_the_first_look_and_the_copy_is_not_published(self):
+        with self.swapping("before"), self.assertRaises(SystemExit) as raised:
+            self.stage()
+        self.assertIn("does not match", str(raised.exception))
+        self.assertFalse(self.output.exists())
+        self.assertEqual(sorted(path.name for path in self.output.parent.iterdir()), [])
+
+    def test_a_disk_replaced_after_the_copy_leaves_the_verified_copy_published(self):
+        with self.swapping("after"):
+            self.stage()
+        disk = sha256_of_file(self.output / "guest/system.img")
+        self.assertNotEqual(disk, sha256_of_file(self.proof / "guest/system.img"))
+        staging = self.published()["proof_staging"]
+        self.assertEqual(staging["staged_disk_sha256"], disk)
+        self.assertEqual(self.published()["producer"]["system_disk_sha256"], disk)
+        self.assertEqual(runtime_release_identity.read_identity(self.output)[runtime_release_identity.AS_BUILT_KEY],
+                         staging["original_manifest_sha256"])
+
+    def test_the_recorded_digests_are_those_of_the_published_disk(self):
+        self.stage()
+        staging = self.published()["proof_staging"]
+        disk = sha256_of_file(self.output / "guest/system.img")
+        self.assertEqual(staging["staged_disk_sha256"], disk)
+        self.assertEqual(staging["original_manifest_sha256"], sha256_of_file(self.proof / "release-manifest.json"))
+
+    def test_a_proof_with_no_commitment_records_neither_digest(self):
+        proof = make_proof(self.root / "uncommitted", digest=False)
+        self.stage(proof)
+        staging = self.published()["proof_staging"]
+        self.assertNotIn("staged_disk_sha256", staging)
+        self.assertNotIn("original_manifest_sha256", staging)
+
+    def test_a_failed_verification_of_the_staged_copy_keeps_the_previous_output(self):
+        self.stage()
+        before = {path.name: path.read_bytes() for path in self.output.rglob("*") if path.is_file()}
+        failing = mock.patch.object(self.module, "verify_staged_disk", side_effect=self.module.StageError("injected"))
+        with failing, self.assertRaises(SystemExit) as raised:
+            self.stage()
+        self.assertIn("injected", str(raised.exception))
+        self.assertEqual({path.name: path.read_bytes() for path in self.output.rglob("*") if path.is_file()}, before)
+        self.assertEqual(sorted(path.name for path in self.output.parent.iterdir()), ["andarium-system"])
+
+    def test_the_artifact_check_sees_the_sealed_manifest(self):
+        # --aot-artifact compares the artifact with the staged directory as it will be published,
+        # the sealed manifest included: an artifact of the proof as built binds only through it.
+        artifact = real_artifact(self.root / "artifact", self.proof)
+        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.module.main(["--release", str(self.proof), "--unsigned-proof", "--output", str(self.output),
+                              "--aot-artifact", str(artifact)])
+        self.assertTrue((self.output / "release-manifest.json").exists())
+
+    def test_a_directory_the_previous_revision_staged_is_named_by_its_own_bytes_alone(self):
+        # That stager recorded the as-built digest with no disk check and no record of one:
+        # the directory has to be restaged, and until it is its alternate digest is ignored.
+        self.stage()
+        manifest = self.published()
+        del manifest["proof_staging"]["staged_disk_sha256"]
+        (self.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        identity = runtime_release_identity.read_identity(self.output)
+        self.assertIsNone(identity[runtime_release_identity.AS_BUILT_KEY])
+        built = release_artifact.release_identity(self.proof)
+        self.assertEqual(runtime_release_identity.differing(identity, built), ["release_manifest_sha256"])
+
+
+class RootFilesTests(unittest.TestCase):
+    """A release's Magisk root files are staged beside its disk, checked first."""
+
+    def setUp(self):
+        self._scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self._scratch.cleanup)
+        self.root = pathlib.Path(self._scratch.name)
+        self.output = self.root / "out/andarium-system"
+        self.checkout = make_checkout(self.root / "checkout")
+        self.files = [
+            "boot/kernel-command-line.txt", "guest/partition-layout.json", "guest/system.img",
+            "release-manifest.json", "root/init_boot-magisk.img",
+            f"root/Magisk-{magisk_fixture.TEST_VERSION}.apk",
+        ]
+
+    def stage(self, release: pathlib.Path, *extra: str, proof: bool = False) -> subprocess.CompletedProcess:
+        return run_script(
+            self.checkout.script, "--release", str(release), "--output", str(self.output),
+            *(["--unsigned-proof"] if proof else []), *extra)
+
+    def test_the_root_files_are_staged_beside_the_disk_as_copies(self):
+        release = rooted_release(self.root / "releases")
+        result = self.stage(release)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(tree(self.output), sorted(self.files))
+        for relative in self.files:
+            self.assertEqual((self.output / relative).read_bytes(), (release / relative).read_bytes(), relative)
+        self.assertEqual(result.stdout, f"staged {FAMILY} {RELEASE_ID} with Magisk root files: {self.output}\n")
+
+    def test_a_proof_with_root_files_stages_them_and_keeps_saying_it_is_a_proof(self):
+        proof = rooted_release(self.root / "proofs", proof=True)
+        result = self.stage(proof, proof=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(tree(self.output), sorted(self.files))
+        staged = json.loads((self.output / "release-manifest.json").read_text())
+        original = json.loads((proof / "release-manifest.json").read_text())
+        self.assertEqual(staged["acceptance"], "unsigned-proof")
+        self.assertEqual(staged["root"], original["root"])
+        self.assertIn("with Magisk root files", result.stdout)
+        self.assertIn("root files: checked against the proof's own init_boot and the APK", result.stdout)
+
+    def test_a_release_without_root_files_stages_none(self):
+        release = make_release(self.root / "releases")
+        self.assertEqual(self.stage(release).returncode, 0)
+        self.assertFalse((self.output / "root").exists())
+
+    def test_each_defect_of_the_root_files_is_refused_and_stages_nothing(self):
+        def replace(relative, change):
+            def edit(directory, manifest):
+                path = directory / relative
+                path.write_bytes(change(path.read_bytes()))
+            return edit
+
+        def flip(data):
+            return bytes([data[0] ^ 1]) + data[1:]
+
+        def stale_stock(directory, manifest):
+            manifest["root"]["boot_image"]["stock_init_boot_sha256"] = "0" * 64
+
+        def stock_as_patched(directory, manifest):
+            stock = magisk_fixture.Fixture(pathlib.Path(tempfile.mkdtemp(dir=self.root))).stock_image
+            (directory / "root/init_boot-magisk.img").write_bytes(stock)
+            manifest["root"]["boot_image"]["sha256"] = hashlib.sha256(stock).hexdigest()
+            manifest["root"]["boot_image"]["size"] = len(stock)
+
+        def other_magiskinit(directory, manifest):
+            other = self.root / "other.apk"
+            magisk_fixture.make_apk_bytes(other, magisk_fixture.apk_members(magisk_fixture.patch_script()) | {
+                "lib/arm64-v8a/libmagiskinit.so": b"another build"})
+            payload = other.read_bytes()
+            (directory / f"root/Magisk-{magisk_fixture.TEST_VERSION}.apk").write_bytes(payload)
+            manifest["root"]["apk"]["sha256"] = hashlib.sha256(payload).hexdigest()
+            manifest["root"]["apk"]["size"] = len(payload)
+
+        def no_record(directory, manifest):
+            del manifest["root"]
+
+        def link_root(directory, manifest):
+            (directory / "root").rename(directory / "root.real")
+            (directory / "root").symlink_to("root.real")
+
+        def unlink(relative):
+            return lambda directory, manifest: (directory / relative).unlink()
+
+        cases = {
+            "a missing patched image": (unlink("root/init_boot-magisk.img"), "root/ is partial"),
+            "a missing APK": (unlink(f"root/Magisk-{magisk_fixture.TEST_VERSION}.apk"), "root/ is partial"),
+            "a patched image that is not the recorded one": (
+                replace("root/init_boot-magisk.img", flip), "recorded size or SHA-256"),
+            "an APK that is not the recorded one": (
+                replace(f"root/Magisk-{magisk_fixture.TEST_VERSION}.apk", flip), "recorded size or SHA-256"),
+            "stock digests that are not the disk's": (stale_stock, "stock digests are not those"),
+            "a patched image that is the stock image": (stock_as_patched, "lz4 legacy"),
+            "an APK with another magiskinit": (other_magiskinit, "not the APK's arm64 magiskinit"),
+            "a root/ with no record": (no_record, "does not declare a root record"),
+            "a file beside the two root files": (
+                lambda directory, manifest: (directory / "root/extra.bin").write_bytes(b"x"),
+                "does not declare"),
+            "an empty directory beside the two root files": (
+                lambda directory, manifest: (directory / "root/empty").mkdir(), "does not declare"),
+            "a root/ that is a link": (link_root, "real directory"),
+        }
+        for proof in (False, True):
+            for name, (edit, message) in cases.items():
+                with self.subTest(name, proof=proof):
+                    directory = self.root / f"case-{int(proof)}-{abs(hash(name))}"
+                    directory.mkdir()
+                    release = rooted_release(directory, proof=proof, edit=edit)
+                    result = self.stage(release, proof=proof)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(self.output.exists())
+
+
+    def test_a_directory_that_is_a_link_is_refused_before_anything_is_read_through_it(self):
+        # Each directory the script reads below must be a real one. The disk behind a
+        # linked guest/ is not the one the manifest names, so that is the refusal if
+        # the script reads through the link first.
+        def link(name, disk=None):
+            def edit(directory, manifest):
+                (directory / name).rename(directory / f"{name}.real")
+                (directory / name).symlink_to(f"{name}.real")
+                if disk is not None:
+                    (directory / f"{name}.real/system.img").write_bytes(disk)
+            return edit
+
+        cases = {
+            "guest": link("guest", b"another disk"),
+            "boot": link("boot"),
+            "root": link("root"),
+        }
+        for proof in (False, True):
+            for name, edit in cases.items():
+                with self.subTest(name, proof=proof):
+                    directory = self.root / f"link-{int(proof)}-{name}"
+                    directory.mkdir()
+                    release = rooted_release(directory, proof=proof, edit=edit)
+                    result = self.stage(release, proof=proof)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertRegex(result.stderr, f"the release's {name}/ must be a real directory")
+                    self.assertFalse(self.output.exists())
+
+
+class StagedRootFilesTests(unittest.TestCase):
+    """What is staged is what was validated and what verifies: the record that names the
+    destinations is the one that was read, the destinations are the two canonical paths,
+    and the staged bytes are checked before they replace the output."""
+
+    def setUp(self):
+        self._scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self._scratch.cleanup)
+        self.root = pathlib.Path(self._scratch.name)
+        self.output = self.root / "out/andarium-system"
+        self.checkout = make_checkout(self.root / "checkout")
+        spec = importlib.util.spec_from_file_location("stage_under_test", self.checkout.script)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    def test_the_destinations_come_from_the_record_that_is_validated(self):
+        # The manifest read at the start names the files; the verifier reads the file
+        # again. A record that names anything but the two canonical paths is refused
+        # whatever the file now says.
+        release = rooted_release(self.root / "releases")
+        manifest = json.loads((release / "release-manifest.json").read_text())
+        self.assertEqual(
+            self.module.check_root(release, manifest),
+            ["root/init_boot-magisk.img", f"root/Magisk-{magisk_fixture.TEST_VERSION}.apk"])
+        manifest["root"]["boot_image"]["path"] = "../../escape.bin"
+        with self.assertRaisesRegex(self.module.StageError, "root record"):
+            self.module.check_root(release, manifest)
+
+    def test_only_the_two_canonical_paths_are_staged(self):
+        release = rooted_release(self.root / "releases")
+        (release.parent / "escape.bin").write_bytes(b"outside")
+        with self.assertRaisesRegex(self.module.StageError, "not a root file"):
+            self.module.stage(release, self.output, None, ["root/../../escape.bin"])
+        self.assertFalse((self.output.parent / "escape.bin").exists())
+        self.assertFalse(self.output.exists())
+
+    def test_the_staged_bytes_are_checked_before_they_replace_the_output(self):
+        release = rooted_release(self.root / "releases")
+        manifest = json.loads((release / "release-manifest.json").read_text())
+        extra = self.module.check_root(release, manifest)
+        self.module.stage(release, self.output, None, extra)
+        before = {path: (self.output / path).read_bytes() for path in self.module.FILES}
+        real_copy = self.module.copy
+
+        def corrupting(source, destination):
+            real_copy(source, destination)
+            if destination.name == "init_boot-magisk.img":
+                destination.write_bytes(destination.read_bytes()[:-1] + b"\x01")
+
+        with mock.patch.object(self.module, "copy", corrupting), \
+                self.assertRaisesRegex(self.module.StageError, "staged root files do not verify"):
+            self.module.stage(release, self.output, None, extra)
+        self.assertEqual({path: (self.output / path).read_bytes() for path in self.module.FILES}, before)
+        self.assertEqual(sorted(path.name for path in self.output.parent.iterdir()), ["andarium-system"])
 
 
 class PackageOptionTests(unittest.TestCase):

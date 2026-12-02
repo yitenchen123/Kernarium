@@ -49,6 +49,10 @@ final class SnapshotsModel {
     // What the prompts hold.
     var taking = false
     var takeName = ""
+    /// The sheet was opened to take a snapshot (Home's "Root is on" card): the
+    /// Take prompt rises once, when the listing is read and Take is allowed
+    /// (`raiseTakeIfAsked`).
+    var takeWhenReady = false
     var renaming: SnapshotID?
     var renameText = ""
     var restoreTarget: SnapshotID?
@@ -61,10 +65,8 @@ final class SnapshotsModel {
     var route: [SnapshotPage] = []
     /// The page beside the list (iPad).
     var selection: SnapshotPage?
-    #if !APP_STORE
     /// The name field of the open snapshot takes the keyboard (the preview).
     var focusName = false
-    #endif
     /// The snapshot just taken, marked for a moment.
     private(set) var fresh: SnapshotID?
 
@@ -325,6 +327,7 @@ final class SnapshotsModel {
         problem = nil
         taking = false
         takeName = ""
+        takeWhenReady = false
         renaming = nil
         renameText = ""
         restoreTarget = nil
@@ -355,6 +358,16 @@ final class SnapshotsModel {
         taking = true
     }
 
+    /// The sheet that was opened to take a snapshot has its listing: the Take
+    /// prompt rises, once, when Take is allowed. When it is not, the sheet's
+    /// reason line says why, as it does for the button, and nothing rises.
+    func raiseTakeIfAsked() {
+        guard takeWhenReady else { return }
+        takeWhenReady = false
+        guard listing != nil, takeRefusal == nil, !taking else { return }
+        requestTake()
+    }
+
     func requestRename(_ id: SnapshotID) {
         renameText = item(id)?.name ?? ""
         renaming = id
@@ -368,6 +381,7 @@ final class SnapshotsModel {
         await settleRenames()
         switch await app.takeSnapshot(named: name) {
         case .done(let made):
+            app.rootSnapshotTaken()
             mark(fresh: made.id)
             // Beside the list (iPad) the new one opens.
             selection = .snapshot(made.id)

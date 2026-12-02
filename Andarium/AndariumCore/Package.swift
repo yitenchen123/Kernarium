@@ -10,7 +10,7 @@ import PackageDescription
 let package = Package(
     name: "AndariumCore",
     defaultLocalization: "en",
-    platforms: [.macOS("27.0"), .iOS("27.0")],
+    platforms: [.macOS("27.0"), .iOS("26.0")],
     products: [
         .library(name: "AndariumCore", targets: ["AndariumCore"]),
         // For the application's hosted tests only: neither application links it.
@@ -28,9 +28,9 @@ let package = Package(
             dependencies: [.product(name: "GuestHostCore", package: "Core")],
             resources: [.process("Resources/Localizable.xcstrings")]
         ),
-        // Simulated controllers and the guest end of the gamepad wire, for tests
-        // and the probe tool. The application never links it (the App Store
-        // bundle check refuses a build that does); the hosted tests do.
+        // Simulated controllers, the guest end of the gamepad and Bluetooth wires and
+        // the layer below the Bluetooth controller, for tests and the probe tools. The application never links it; the hosted
+        // tests do.
         .target(
             name: "AndariumCoreTestSupport",
             dependencies: ["AndariumCore"]
@@ -45,47 +45,26 @@ let package = Package(
             dependencies: ["AndariumCore"],
             swiftSettings: [.define("FEEDBACK_MAIL")]
         ),
-        // Buy me tokens' logic, for the package's tests only, built the way
-        // Send feedback's is: its sources are the application's own (a symlink to
-        // Andarium/Shared/TipJar/Logic), which the application compiles only where
-        // the tip jar is compiled in, so no product of the package carries any of
-        // it; here the condition is always set. Neither application links it.
-        .target(
-            name: "AndariumTipJarLogic",
-            swiftSettings: [.define("TIP_JAR")]
-        ),
-        // Review on the App Store's logic, for the package's tests only, built the
-        // same way (a symlink to Andarium/Shared/Review/Logic).
-        .target(
-            name: "AndariumReviewLogic",
-            swiftSettings: [.define("APP_REVIEW")]
-        ),
-        // The App Store notice's logic (TestFlight builds), for the package's tests
-        // only, by the same rule (a symlink to Andarium/Shared/StoreLink/Logic).
-        .target(
-            name: "AndariumStoreLinkLogic",
-            swiftSettings: [.define("TESTFLIGHT_STORE_LINK")]
-        ),
-        // Follow developer on X's logic, for the package's tests only, by the same
-        // rule (a symlink to Andarium/Shared/FollowX/Logic).
+        // Follow developer on X's logic, for the package's tests only, built the
+        // way Send feedback's is (a symlink to Andarium/Shared/FollowX/Logic).
         .target(
             name: "AndariumFollowXLogic",
             swiftSettings: [.define("FOLLOW_X")]
-        ),
-        // The ICP filing footnote's logic, for the package's tests only, by the same
-        // rule (a symlink to Andarium/Shared/ICP/Logic).
-        .target(
-            name: "AndariumICPLogic",
-            swiftSettings: [.define("ICP_FILING")]
         ),
         // A test-only tool that plays a gamepad script to the guest's relay.
         .executableTarget(
             name: "andarium-gamepad-probe",
             dependencies: ["AndariumCore", "AndariumCoreTestSupport"]
         ),
+        // A test-only tool that runs the Bluetooth controller, with no radio behind
+        // it, against the guest's Bluetooth stream.
+        .executableTarget(
+            name: "andarium-bluetooth-probe",
+            dependencies: ["AndariumCore", "AndariumCoreTestSupport"]
+        ),
         .testTarget(
             name: "AndariumCoreTests",
-            dependencies: ["AndariumCore", "AndariumCoreTestSupport", "AndariumFeedbackLogic", "AndariumFollowXLogic", "AndariumICPLogic", "AndariumTipJarLogic", "AndariumReviewLogic", "AndariumStoreLinkLogic"]
+            dependencies: ["AndariumCore", "AndariumCoreTestSupport", "AndariumFeedbackLogic", "AndariumFollowXLogic"]
         ),
     ]
 )

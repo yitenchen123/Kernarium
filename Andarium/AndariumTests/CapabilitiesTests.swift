@@ -227,18 +227,23 @@ struct CapabilitiesFlowTests {
 
     // MARK: The order of the rows
 
-    /// Location sits above Microphone, Camera follows Microphone and Haptics
-    /// comes last; the section draws its rows in this order, which VoiceOver
-    /// reads.
-    @Test func capabilitiesAreListedLocationMicrophoneCameraHaptics() {
-        #expect(CapabilitiesSection.Row.allCases == [.location, .microphone, .camera, .haptics])
-        #expect(CapabilitiesSection.rows(hapticsAvailable: true) == [.location, .microphone, .camera, .haptics])
+    /// Location sits above Microphone, Camera follows Microphone, Bluetooth
+    /// follows Camera and Haptics comes last; the section draws its rows in
+    /// this order, which VoiceOver reads.
+    @Test func capabilitiesAreListedLocationMicrophoneCameraBluetoothHaptics() {
+        #expect(CapabilitiesSection.Row.allCases == [.location, .microphone, .camera, .bluetooth, .haptics])
+        #expect(
+            CapabilitiesSection.rows(hapticsAvailable: true, bluetoothOffered: true)
+                == [.location, .microphone, .camera, .bluetooth, .haptics])
     }
 
     /// An iPad, a Mac and the Simulator have no Taptic Engine: nothing to
     /// switch, so no row (and no disabled one).
     @Test func hapticsHasNoRowWithoutADeviceThatHasThem() {
-        #expect(CapabilitiesSection.rows(hapticsAvailable: false) == [.location, .microphone, .camera])
+        #expect(CapabilitiesSection.rows(hapticsAvailable: false, bluetoothOffered: false) == [.location, .microphone, .camera])
+        #expect(
+            CapabilitiesSection.rows(hapticsAvailable: false, bluetoothOffered: true)
+                == [.location, .microphone, .camera, .bluetooth])
         #expect(!setup().model.hapticsAvailable)
     }
 
@@ -273,7 +278,6 @@ struct CapabilitiesFlowTests {
         #expect(s.model.guest?.location == false && s.model.guest?.microphone == false)
     }
 
-    #if !APP_STORE
     /// A harness launch that silences haptics runs as if the switch were off:
     /// the device plays nothing, and the person's choice, as shown and as
     /// stored, is not touched, whether the switch is turned meanwhile or not.
@@ -322,7 +326,6 @@ struct CapabilitiesFlowTests {
         // A view with no model (a preview) plays as it always did.
         #expect(InterfaceFeedback.playing(.selection, in: nil) == .selection)
     }
-    #endif
 
     @Test func aGuestStoredBeforeTheSwitchReadsAsOn() throws {
         let old = Data(#"{"cores":2,"memoryMiB":1024,"capacityGiB":8,"microphone":false,"includeInBackups":false}"#.utf8)

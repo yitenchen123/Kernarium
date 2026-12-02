@@ -113,7 +113,9 @@ Guid parseGuid(std::string_view text)
 	std::array<std::uint8_t, 16> canonical {};
 	std::size_t out = 0;
 	for (std::size_t index = 0; index < text.size();) {
-		if (text[index] == '-') {
+		/* Only the four separators are dashes: a dash anywhere else is
+		 * no digit, so the digits are exactly 32 and in their places. */
+		if (index == 8 || index == 13 || index == 18 || index == 23) {
 			++index;
 			continue;
 		}
@@ -234,6 +236,28 @@ File::File(const std::filesystem::path &path)
 	if (descriptor_ < 0)
 		throw std::system_error(errno, std::generic_category(),
 					"cannot open " + path.string());
+}
+
+File::File(int directory, const char *name)
+{
+	/* O_NONBLOCK: a pipe at this name must be refused below, not waited on
+	 * until a writer comes. It means nothing to a regular file. */
+	descriptor_ = openat(directory, name,
+			     O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (descriptor_ < 0)
+		throw std::system_error(errno, std::generic_category(),
+					std::string{"cannot open "} + name);
+	struct stat details {};
+	if (fstat(descriptor_, &details) != 0 || !S_ISREG(details.st_mode) ||
+	    details.st_size < 0) {
+		(void)close(descriptor_);
+		descriptor_ = -1;
+		throw std::invalid_argument(std::string{"unsafe regular file: "} + name);
+	}
+	size_ = static_cast<std::uint64_t>(details.st_size);
+	const int flags = fcntl(descriptor_, F_GETFL);
+	if (flags >= 0)
+		(void)fcntl(descriptor_, F_SETFL, flags & ~O_NONBLOCK);
 }
 
 File::~File()

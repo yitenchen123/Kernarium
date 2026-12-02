@@ -27,7 +27,7 @@ extension SendFeedbackMissing {
             String(localized: "Describe what you did and what happened, then send again.", table: "Feedback")
         case .both:
             String(
-                localized: "Write what went wrong in the Problem line, and describe what you did and what happened, then send again.",
+                localized: "Fill in the Problem line and describe what happened, then send again.",
                 table: "Feedback")
         }
     }
@@ -42,16 +42,28 @@ final class SendFeedbackModel {
     @ObservationIgnored let app: AppModel
     @ObservationIgnored let staging: SendFeedbackStaging
     @ObservationIgnored let folder: SendFeedbackFolder
-    /// The access held to the files picked from Files, one per attachment.
+    /// The access held to the files picked from Files, one per attachment. The
+    /// picker hands over copies of Andarium's own, which carry none, so a pick
+    /// holds nothing here; a provider's original that arrived as it is would.
     @ObservationIgnored let scopes: SendFeedbackScopes
+    /// The folders that hold the copies the document picker made, one per pick
+    /// (`PickedFolder`): kept while a row of the pick stays, removed with the
+    /// sheet.
+    @ObservationIgnored private var pickedFolders: [PickedFolder] = []
     @ObservationIgnored private var fileCancellation: SendFeedbackCancellation?
 
     /// What is written and attached; `state` adds what the app says live.
     var form: SendFeedbackForm
+    /// The tool the person installed Andarium with, as the picker shows it: the last one chosen on this
+    /// device until another is, nil when none was. It goes into the mail's information block and is
+    /// never needed to send.
+    private(set) var installMethod: SendFeedbackInstallMethod?
     private(set) var thumbnails: [UUID: UIImage] = [:]
     /// The overlay of a file that cannot be used where it is while it is copied;
     /// the sheet draws it over itself. The Simulator preview sets it for a capture.
     var fileBusy: BusyState?
+    /// The system's document picker, in copy mode, is up over the sheet.
+    var pickingFiles = false
     var failure: SendFeedbackFailure?
     /// Send was tapped while the problem or the details were empty: the alert
     /// that says which, over the sheet. Nothing opens.
@@ -94,10 +106,11 @@ final class SendFeedbackModel {
         folder = staging.makeFolder()
         scopes = SendFeedbackScopes(system: app.feedbackServices.files)
         form = SendFeedbackForm(mailAvailable: app.feedbackServices.canSendMail(), running: app.virtualMachineRuns)
+        installMethod = app.feedbackServices.installPreference.method
     }
 
     deinit {
-        folder.removeAll()
+        folder.dispose()
         scopes.releaseAll()
     }
 
@@ -129,7 +142,17 @@ final class SendFeedbackModel {
     /// The basic information the mail ends with; once the mail is sent, the block it went with.
     var information: SendFeedbackInformation {
         if form.sent, let mailedInformation { return mailedInformation }
-        return app.feedbackInformation()
+        var information = app.feedbackInformation()
+        information.installMethod = installMethod
+        return information
+    }
+
+    /// The person chose how Andarium was installed, or nothing: the block says it and the next sheet offers
+    /// it again. Only the choice is kept on the device; nothing is asked of it before Send.
+    func chooseInstallMethod(_ method: SendFeedbackInstallMethod?) {
+        guard !closed, !form.sent else { return }
+        installMethod = method
+        app.feedbackServices.installPreference.keep(method)
     }
 
     /// Mail can come back when the person adds an account in iOS Settings, and
@@ -178,7 +201,7 @@ final class SendFeedbackModel {
         }
         guard !packages.isEmpty else { return }
         packages.forEach(remove)
-        failure = Self.packageFailure(count: packages.count)
+        failure = Self.packageFailure()
     }
 
     // MARK: Bug report
@@ -220,6 +243,9 @@ final class SendFeedbackModel {
 
     // MARK: Screenshot
 
+    /// The screenshot being written, until it ends: the picture is encoded and saved off the main thread.
+    @ObservationIgnored private(set) var screenshotWriting: Task<Void, Never>?
+
     /// Takes the virtual machine's picture as it is now and attaches it.
     func takeScreenshot() {
         guard state.canTakeScreenshot else { return }
@@ -233,12 +259,17 @@ final class SendFeedbackModel {
         }
         form.takingScreenshot = true
         let folder = folder
-        Task { [weak self] in
+        let encode = app.feedbackServices.encodeScreenshot
+        screenshotWriting = Task { [weak self] in
             let box = ImageBox(image: image)
-            let written = await Task.detached { try Self.writePNG(box.image, into: folder) }.result
+            let written = await Task.detached { try Self.writePNG(box.image, into: folder, encode: encode) }.result
             let thumbnail = await image.byPreparingThumbnail(
                 ofSize: Self.thumbnailSize(for: image.size, longSide: CGFloat(SendFeedbackMedia.thumbnailPixels)))
-            guard let self else { return }
+            guard let self else {
+                // The model was let go while the picture was written: nothing else will remove the file.
+                if case .success(let url) = written { folder.remove(url) }
+                return
+            }
             form.takingScreenshot = false
             switch written {
             case .success(let url):
@@ -252,6 +283,7 @@ final class SendFeedbackModel {
                 form.attachments.add(attachment)
                 thumbnails[attachment.id] = thumbnail
             case .failure(let error):
+                guard !closed else { return }
                 fail(String(localized: "Screenshot not taken", table: "Feedback"), error.localizedDescription)
             }
         }
@@ -261,8 +293,10 @@ final class SendFeedbackModel {
         let image: UIImage
     }
 
-    private nonisolated static func writePNG(_ image: UIImage, into folder: SendFeedbackFolder) throws -> URL {
-        guard let data = image.pngData() else { throw CocoaError(.fileWriteUnknown) }
+    private nonisolated static func writePNG(
+        _ image: UIImage, into folder: SendFeedbackFolder, encode: @Sendable (UIImage) -> Data?
+    ) throws -> URL {
+        guard let data = encode(image) else { throw CocoaError(.fileWriteUnknown) }
         let url = try folder.reserve("screenshot.png")
         try data.write(to: url)
         return url
@@ -280,17 +314,29 @@ final class SendFeedbackModel {
     /// load at all.
     typealias MediaLoader = @MainActor () async -> SendFeedbackPickedFile?
 
+    /// The load of the picked item that is under way, so that closing the sheet can cancel it.
+    @ObservationIgnored private var mediaLoading: Task<SendFeedbackPickedFile?, Never>?
+
     /// Takes in what the picker returned: each item loads, then moves into the
     /// sheet's folder and becomes a row with its picture, size and, for a
     /// video, its length. The importing state lasts from before the first
     /// load to after the last, so Send waits for the files it will carry; an
     /// item that does not load counts as one that was not added.
+    ///
+    /// A sheet that closes asks the picker for nothing more: the load under
+    /// way is cancelled, and a file it delivers all the same is taken out
+    /// again (`take`).
     func importMedia(loading loaders: [MediaLoader]) async {
-        guard !loaders.isEmpty else { return }
+        guard !loaders.isEmpty, !closed else { return }
         form.importingMedia = true
         var failed = 0
         for load in loaders {
-            if let file = await load() {
+            if closed { break }
+            let loading = Task { await load() }
+            mediaLoading = loading
+            let loaded = await loading.value
+            mediaLoading = nil
+            if let file = loaded {
                 if await take(file) == false { failed += 1 }
             } else {
                 failed += 1
@@ -354,21 +400,44 @@ final class SendFeedbackModel {
 
     // MARK: Files
 
-    /// Opens the system's document picker. What it returns is added where it
-    /// is kept (`addFiles`).
+    /// Opens the system's document picker, in copy mode like Install APK's
+    /// (`CopyDocumentPicker`, which the sheet presents). What it returns is
+    /// added from the copies it made (`filesPicked`).
     func pickFiles() {
         guard state.canAddFiles else { return }
-        _ = app.feedbackServices.pickFiles { [weak self] urls in
-            guard let self else { return }
-            Task { await self.addFiles(urls) }
+        pickingFiles = true
+    }
+
+    /// The picker's answer: the copies of the files, in a folder of Andarium's
+    /// own that the sheet keeps until it closes, or why they did not arrive
+    /// (the same line as a file that cannot be read).
+    func filesPicked(_ result: Result<PickedCopies, Error>) {
+        switch result {
+        case .failure:
+            guard !closed else { return }
+            failure = Self.fileFailure([.unavailable], device: app.host.name)
+        case .success(let picked):
+            guard !closed, state.canAddFiles else {
+                picked.folder.discard()
+                return
+            }
+            pickedFolders.append(picked.folder)
+            Task { await self.addFiles(picked.urls) }
         }
     }
 
-    /// Takes in the files the picker opened where they are kept. Each one is
+    /// Removes a copy of the picker's that no row keeps: a file that was
+    /// refused or taken into the sheet's own folder instead, or a row that was
+    /// removed. Only a file of the picker's folders is touched.
+    private func releasePicked(_ url: URL) {
+        for picked in pickedFolders { picked.release(url) }
+    }
+
+    /// Takes in the files the picker made copies of. Each one is
     /// looked at without being read: a folder, a package, an empty file or one
     /// that is not reachable is refused; a file the composer can map from
-    /// where it is becomes a row, with the picker's access held until the row
-    /// goes; any other (its provider has not downloaded it, its volume refuses
+    /// where it is becomes a row, with the access it carries, if any, held
+    /// until the row goes; any other (its volume refuses
     /// mapping) is copied into the sheet's folder, with the overlay and its
     /// Cancel, and the access let go. Picking a file again attaches it again.
     /// Send waits for all of it. A batch that arrives while another is being
@@ -389,12 +458,18 @@ final class SendFeedbackModel {
             } catch {
                 refusals.append(.unavailable)
             }
+            if !form.attachments.items.contains(where: { $0.inPlace && $0.url == url }) { releasePicked(url) }
+        }
+        // A batch that was cancelled (or whose sheet closed) leaves files it never looked at: the picker's copy
+        // of each one that no row keeps goes now, not when the sheet closes.
+        for url in urls where !form.attachments.items.contains(where: { $0.inPlace && $0.url == url }) {
+            releasePicked(url)
         }
         fileBusy = nil
         fileCancellation = nil
         form.addingFiles = false
-        // A copy that was still under way as the sheet closed may have made its folder again.
-        if closed { folder.removeAll() }
+        // A copy that was still under way as the sheet closed finds the folder disposed of; it leaves nothing.
+        if closed { folder.dispose() }
         guard !refusals.isEmpty, !closed else { return }
         failure = Self.fileFailure(refusals, device: app.host.name)
     }
@@ -461,7 +536,7 @@ final class SendFeedbackModel {
         BusyState(
             title: String(localized: "Copying file", table: "Feedback"),
             detail: String(
-                localized: "Andarium makes its own copy of this file before attaching it. Large files take a while.",
+                localized: "Large files take a while.",
                 table: "Feedback"),
             progress: progress, cancel: cancel)
     }
@@ -482,27 +557,23 @@ final class SendFeedbackModel {
     /// refusals they are one line among the others. Either way the details are ready to type in afterwards.
     static func fileFailure(_ refusals: [SendFeedbackFileRefusal], device: String) -> SendFeedbackFailure {
         let packages = refusals.filter { $0 == .androidPackage }.count
-        if packages > 0, packages == refusals.count { return packageFailure(count: packages) }
+        if packages > 0, packages == refusals.count { return packageFailure() }
         return SendFeedbackFailure(
             title: fileFailureTitle(count: refusals.count), message: fileFailureMessage(refusals, device: device),
             focusesDetails: packages > 0)
     }
 
-    /// The alert for `count` Android packages that were not attached.
-    static func packageFailure(count: Int) -> SendFeedbackFailure {
+    /// The alert for Android packages that were not attached.
+    static func packageFailure() -> SendFeedbackFailure {
         SendFeedbackFailure(
             title: String(localized: "APK files can\u{2019}t be sent by mail", table: "Feedback"),
-            message: packageLine(count: count), focusesDetails: true)
+            message: packageLine(), focusesDetails: true)
     }
 
-    private static func packageLine(count: Int) -> String {
-        count == 1
-            ? String(
-                localized: "Mail services reject messages that carry an APK, so this file was not attached. Paste a download link for the app in the details instead.",
-                table: "Feedback")
-            : String(
-                localized: "Mail services reject messages that carry an APK, so these files were not attached. Paste a download link for the app in the details instead.",
-                table: "Feedback")
+    private static func packageLine() -> String {
+        String(
+            localized: "Mail services reject APK files. Paste a download link in the details instead.",
+            table: "Feedback")
     }
 
     /// One line for each reason a file was refused, in a fixed order.
@@ -526,8 +597,7 @@ final class SendFeedbackModel {
                 localized: "A file couldn\u{2019}t be read. Check that it is still in Files and downloaded, then try again.",
                 table: "Feedback"))
         }
-        let packages = refusals.filter { $0 == .androidPackage }.count
-        if packages > 0 { lines.append(packageLine(count: packages)) }
+        if refusals.contains(.androidPackage) { lines.append(packageLine()) }
         return lines.joined(separator: "\n")
     }
 
@@ -571,14 +641,15 @@ final class SendFeedbackModel {
         }
     }
 
-    /// Takes a file out of the mail. A staged file is deleted; a file kept
-    /// where the person has it is only let go.
+    /// Takes a file out of the mail. A staged file and a copy of the picker's
+    /// are deleted; a file kept where the person has it is only let go.
     func remove(_ attachment: SendFeedbackAttachment) {
         guard let removed = form.attachments.remove(attachment.id) else { return }
         if viewing?.id == removed.id { viewing = nil }
         reports[removed.id] = nil
         if removed.inPlace {
             scopes.release(removed.id)
+            releasePicked(removed.url)
         } else {
             folder.remove(removed.url)
         }
@@ -682,13 +753,13 @@ final class SendFeedbackModel {
             fail(
                 String(localized: "Attachment not available", table: "Feedback"),
                 String(
-                    localized: "An attachment is no longer available, so it was taken out of the list. Check the list, then send again.",
+                    localized: "It was taken out of the list. Check the list, then send again.",
                     table: "Feedback"))
         } else {
             fail(
                 String(localized: "Attachments not available", table: "Feedback"),
                 String(
-                    localized: "\(gone.count) attachments are no longer available, so they were taken out of the list. Check the list, then send again.",
+                    localized: "\(gone.count) were taken out of the list. Check the list, then send again.",
                     table: "Feedback"))
         }
     }
@@ -732,6 +803,7 @@ final class SendFeedbackModel {
         viewing = nil
         reports = [:]
         fileCancellation?.cancel()
+        mediaLoading?.cancel()
         app.busyOverSheet = false
         app.feedbackSheetOpen = false
         app.feedbackFromBoot = false
@@ -753,7 +825,9 @@ final class SendFeedbackModel {
         guard !filesReleased else { return }
         filesReleased = true
         for item in form.attachments.items where item.inPlace { scopes.release(item.id) }
-        folder.removeAll()
+        pickedFolders.forEach { $0.discard() }
+        pickedFolders = []
+        folder.dispose()
         try? FileManager.default.removeItem(at: staging.incoming)
     }
 

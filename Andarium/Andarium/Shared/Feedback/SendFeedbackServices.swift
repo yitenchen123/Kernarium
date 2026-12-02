@@ -28,21 +28,19 @@ struct SendFeedbackServices {
     /// person left it, once; false when there is nothing to present from.
     var presentMail: @MainActor (SendFeedbackMailRequest, @escaping @MainActor (SendFeedbackMailResult) -> Void) -> Bool =
         SendFeedbackComposer.present
-    /// Presents the document picker over whatever is on screen, which opens
-    /// what the person chooses where it is kept, and reports the URLs once;
-    /// false when there is nothing to present from.
-    var pickFiles: @MainActor (@escaping @MainActor ([URL]) -> Void) -> Bool = SendFeedbackFilePicker.present
     /// What the sheet asks of the file system for a picked file.
     var files = SendFeedbackFileSystem()
+    /// Where the installation method last chosen is kept: the application's defaults.
+    var installPreference = SendFeedbackInstallPreference()
     /// The virtual machine's display as it is now.
     var captureScreen: @MainActor (AppModel) -> UIImage? = { $0.driver?.captureGuestDisplay() }
+    /// The PNG of a screenshot, made off the main thread before the sheet's folder is asked for its path.
+    var encodeScreenshot: @Sendable (UIImage) -> Data? = { $0.pngData() }
     /// Seconds the virtual machine has run.
     var runningSeconds: @MainActor (AppModel) -> Int? = { $0.driver?.runningSeconds() }
     /// The moment a file the sheet makes by itself is named for.
     var now: @MainActor () -> Date = { Date() }
-    #if !APP_STORE
-    // The Simulator preview's hooks. The App Store product has neither the
-    // properties nor the code that reads them.
+    // The Simulator preview's hooks.
     /// Opens the sheet once Home or Settings has settled, as a launch of the
     /// Simulator preview asks; never in the application.
     var previewOpensAtLaunch = false
@@ -51,7 +49,6 @@ struct SendFeedbackServices {
     var previewOpensOverBoot = false
     /// Runs when the sheet appears: the Simulator preview fills a draft with it.
     var previewPrepare: @MainActor (SendFeedbackModel) async -> Void = { _ in }
-    #endif
 }
 
 /// Where the receiver's address is read from.

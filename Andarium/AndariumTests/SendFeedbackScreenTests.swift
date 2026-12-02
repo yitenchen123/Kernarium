@@ -111,6 +111,11 @@ struct SendFeedbackScreenTests {
         private var open = false
         func release() { lock.withLock { open = true } }
         var isOpen: Bool { lock.withLock { open } }
+        /// Waits until it is released, or 20 s: a test that never releases it fails on what it checks.
+        func wait() {
+            let deadline = ContinuousClock.now + .seconds(20)
+            while !isOpen && ContinuousClock.now < deadline { usleep(2000) }
+        }
     }
 
     // MARK: Entrances
@@ -334,6 +339,32 @@ struct SendFeedbackScreenTests {
         sheet.close()
     }
 
+    /// The writer encodes the picture off the main thread and only then reserves its path in the sheet's folder.
+    /// A sheet discarded in between (and, in the second case, let go of too) must not have the folder made again
+    /// with a PNG in it: nothing is left behind, with or without a model to clean up.
+    @Test(arguments: [false, true])
+    func aScreenshotStillBeingWrittenWhenTheDraftIsDiscardedLeavesNothingBehind(modelLetGo: Bool) async throws {
+        let gate = Gate()
+        let fixture = fixture()
+        // The picture is encoded off the main thread, before the path is reserved: hold it there.
+        fixture.app.feedbackServices.encodeScreenshot = { image in
+            gate.wait()
+            return image.pngData()
+        }
+        var sheet: SendFeedbackModel? = fixture.sheet()
+        let folder = try #require(sheet).folder.url
+        try #require(sheet).takeScreenshot()
+        let writing = try #require(sheet?.screenshotWriting)
+        sheet?.close()
+        if modelLetGo { sheet = nil }
+        gate.release()
+        await writing.value
+        #expect(!FileManager.default.fileExists(atPath: folder.path), "no folder and no PNG after the draft ended")
+        #expect(sheet?.form.attachments.isEmpty ?? true && sheet?.failure == nil)
+        gate.release()
+        sheet?.close()
+    }
+
     @Test func aDisplayThatIsNotThereGivesAnAlertAndNoRow() {
         let fixture = fixture(screen: nil)
         let sheet = fixture.sheet()
@@ -413,6 +444,43 @@ struct SendFeedbackScreenTests {
         sheet.close()
     }
 
+    @Test func aDraftDiscardedWhileAnItemLoadsAsksForNoMoreItemsAndCancelsTheLoad() async throws {
+        let fixture = fixture()
+        let sheet = fixture.sheet()
+        let started = Gate()
+        let gate = Gate()
+        var secondAsked = false
+        var firstSawCancel = false
+        var delivered: SendFeedbackPickedFile?
+        let loaders: [SendFeedbackModel.MediaLoader] = [
+            {
+                started.release()
+                // The load (an iCloud video coming down) lasts, and the person discards the draft meanwhile.
+                while !gate.isOpen { try? await Task.sleep(for: .milliseconds(5)) }
+                firstSawCancel = Task.isCancelled
+                // What arrives late is a file in the sheet's incoming folder, as the live loader leaves one.
+                delivered = try? self.pickedPhoto(in: fixture, named: "late.png")
+                return delivered
+            },
+            {
+                secondAsked = true
+                return try? self.pickedPhoto(in: fixture, named: "second.png")
+            },
+        ]
+        let importing = Task { await sheet.importMedia(loading: loaders) }
+        #expect(await eventually { started.isOpen })
+        sheet.close()
+        gate.release()
+        await importing.value
+        #expect(!secondAsked, "a discarded draft requests nothing more from the picker")
+        #expect(firstSawCancel, "the load under way is cancelled as the sheet closes")
+        let late = try #require(delivered)
+        #expect(!FileManager.default.fileExists(atPath: late.url.path), "what arrived after the close is removed")
+        let left = (try? FileManager.default.contentsOfDirectory(atPath: fixture.staging.incoming.path)) ?? []
+        #expect(left.isEmpty, "nothing stays in the incoming folder")
+        #expect(sheet.form.attachments.isEmpty && !sheet.folder.exists && sheet.failure == nil && !sheet.state.importingMedia)
+    }
+
     @Test func anItemThatDoesNotLoadCountsAsNotAddedAndIsReported() async throws {
         let fixture = fixture()
         let sheet = fixture.sheet()
@@ -470,14 +538,18 @@ struct SendFeedbackScreenTests {
         #expect(request.body.contains("Android: r2\n"))
         #expect(request.body.contains("Running: yes, for 2 min\n"))
         #expect(request.body.contains("Free space: \(Formats.size(bytes: 41_000_000_000))\n"))
+        #expect(
+            request.body.contains(
+                "Memory capabilities: Increased Memory Limit not applicable, "
+                    + "Extended Virtual Addressing not applicable\n"))
         #expect(request.attachments.map(\.kind) == [.bugReport])
         // Only the information the block has fields for: no name, no identifier, no path.
         let keys = request.body.components(separatedBy: "\n--\n")[1].split(separator: "\n").compactMap {
             $0.split(separator: ":").first.map(String.init)
         }
         #expect(keys == [
-            "App", "Device", "iOS", "Language", "Virtual machine", "Android", "Running", "Free space", "Thermal state",
-            "Frame rate limit when hot",
+            "App", "Installed with", "Device", "iOS", "Language", "Virtual machine", "Android", "Running", "Free space",
+            "Memory capabilities", "Thermal state", "Frame rate limit when hot",
         ])
         #expect(!request.body.contains(NSHomeDirectory()))
         sheet.close()

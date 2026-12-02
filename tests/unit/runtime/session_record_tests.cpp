@@ -376,6 +376,59 @@ void test_boot_unobserved()
 	unlink(path.c_str());
 }
 
+/* The state names the ramdisk the boot used, so that an application reads from
+ * the record alone whether a boot that did not finish was the root ramdisk's.
+ * It is the boot's own: the facts of the next boot forget it. */
+void test_the_record_names_the_boots_ramdisk()
+{
+	const TestConsole console;
+	const std::string stuck = "init: init first stage started!\n";
+	for (const auto &[ramdisk, name] :
+	     {std::pair{uml::runtime::BootRamdisk::stock, "stock"},
+		     std::pair{uml::runtime::BootRamdisk::root, "root"},
+		     std::pair{uml::runtime::BootRamdisk::recovery, "recovery"}}) {
+		uml::runtime::reset_session_record();
+		uml::runtime::set_session_boot_facts(true, 1);
+		uml::runtime::set_session_boot_ramdisk(ramdisk);
+		const std::string path = temporary_record();
+		require(uml::runtime::begin_session_record(path,
+			console.arguments()));
+		std::string state = state_of(path);
+		const std::string line = std::string("\nboot unobserved\nrestarts 1\nramdisk ") +
+			name + "\n";
+		require(has(state, line),
+			std::string("a begun boot did not name its ramdisk ") + name +
+			": " + state);
+		/* The end keeps it, with and without the output. */
+		console.write(stuck);
+		uml::runtime::end_session_record(SessionEnd::stopped, 0);
+		state = state_of(path);
+		require(has(state, std::string("\nramdisk ") + name + "\n"),
+			std::string("an ended boot lost its ramdisk ") + name + ": " + state);
+		unlink(path.c_str());
+	}
+
+	/* A boot whose ramdisk was never chosen, and the next boot after one that
+	 * was, say none; a guest that reports no boot says none whatever is set. */
+	uml::runtime::reset_session_record();
+	uml::runtime::set_session_boot_facts(true, 0);
+	uml::runtime::set_session_boot_ramdisk(uml::runtime::BootRamdisk::root);
+	uml::runtime::set_session_boot_facts(true, 1);
+	std::string path = temporary_record();
+	require(uml::runtime::begin_session_record(path, console.arguments()));
+	require(!has(state_of(path), "ramdisk "),
+		"a boot inherited the ramdisk of the one before");
+	unlink(path.c_str());
+	uml::runtime::reset_session_record();
+	uml::runtime::set_session_boot_facts(false, 0);
+	uml::runtime::set_session_boot_ramdisk(uml::runtime::BootRamdisk::root);
+	path = temporary_record();
+	require(uml::runtime::begin_session_record(path, console.arguments()));
+	require(!has(state_of(path), "ramdisk "),
+		"a guest that reports no boot named a ramdisk");
+	unlink(path.c_str());
+}
+
 /* The restart count and the boot belong to their session: the next one
  * starts unobserved again, whatever the one before did. */
 void test_boot_state_per_session()
@@ -557,6 +610,48 @@ void test_the_end_outlasts_state_checkpoints()
 	}
 }
 
+/* The memory slot says what the process's signing gave it, once the process
+ * has read it: a record begun before that has no such line, and one begun after
+ * carries it directly under the memory line, inside the slot, however often it
+ * is read. This test process is a macOS one, which has nothing to lack. */
+void test_the_record_names_the_processs_signing()
+{
+	uml::runtime::reset_session_record();
+	std::string path = temporary_record();
+	require(uml::runtime::begin_session_record(path, {}));
+	require(!has(read_file(path), "\nentitlements "),
+		"a record begun before the reading has the line");
+	uml::runtime::end_session_record(SessionEnd::powered_off, 0);
+	unlink(path.c_str());
+	uml::runtime::capture_process_entitlements();
+	uml::runtime::capture_process_entitlements();
+	uml::runtime::reset_session_record();
+	path = temporary_record();
+	require(uml::runtime::begin_session_record(path, {}));
+	const std::string record = read_file(path);
+	const std::size_t memory = record.find("\nmemory at ");
+	const std::size_t line = record.find("\nentitlements ");
+	require(memory != std::string::npos && line != std::string::npos &&
+		memory < line && line < slot_bytes,
+		"the line is not in the memory slot after the memory line: " + record);
+	require(record.find("\nentitlements ", line + 1) == std::string::npos,
+		"the line is there twice");
+	const std::string words = record.substr(line + 1,
+		record.find('\n', line + 1) - line - 1);
+	require(words.starts_with("entitlements iml=not-applicable "
+		"eva=not-applicable iml_key=") &&
+		words.find(" limit_mib=") != std::string::npos &&
+		words.find(" max_address_gib=") != std::string::npos &&
+		words.find(" free_run_mib=none") != std::string::npos,
+		"the line is not the decision and its readings: " + words);
+	/* The reader of the record takes it as one of its keys. */
+	require(record.starts_with("uml-session 8\nmemory at ") &&
+		record[slot_bytes - 1] == '\n',
+		"the memory slot's layout changed");
+	uml::runtime::end_session_record(SessionEnd::powered_off, 0);
+	unlink(path.c_str());
+}
+
 void test_record_lifecycle()
 {
 	uml::runtime::reset_session_record();
@@ -713,6 +808,15 @@ const std::string made_up_key =
 const std::string made_up_serial = "TESTSERIAL0123";
 const std::string made_up_zone = "Test/Nowhere";
 const std::string made_up_address = "02:ab:cd:00:11:22";
+/* The Bluetooth controller's address, as the installation's identity makes it
+ * (locally administered, unicast). The runtime puts it on no kernel argument,
+ * so no session learns it, and the record takes it out as any hardware address
+ * by its shape. The salt the controller derives its peers' addresses from is
+ * known to the application alone: no kernel argument, no host message and no
+ * guest text carries it, so the record must hold none of it either. */
+const std::string made_up_bluetooth_address = "0a:51:62:73:84:95";
+const std::string made_up_bluetooth_salt =
+	"3b9f0a41c67d52e8a1904cf7be2358d6f01a7c34e9b8d5026ac1f7e38b4d9065";
 
 /* The kernel arguments through which the runtime states them. */
 std::vector<std::string> identity_arguments()
@@ -739,13 +843,15 @@ void require_no_identity(const std::string &record, const std::string &where)
 	require_no_part_of(record, made_up_serial, where);
 	require_no_part_of(record, made_up_zone, where);
 	require_no_part_of(record, made_up_address, where);
+	require_no_part_of(record, made_up_bluetooth_address, where);
+	require_no_part_of(record, made_up_bluetooth_salt, where);
 }
 
 /* The kernel echoes its command line, which carries the guest's serial
  * number, the host's adb key and the time zone it was given, and init prints
  * a property it cannot set with the value: the record keeps the output and
  * none of the three values, wherever they stand, and no hardware address,
- * and it puts what the application's start log puts in their place. */
+ * and it puts masking words in their place. */
 void test_the_record_keeps_no_identity_values()
 {
 	uml::runtime::reset_session_record();
@@ -761,6 +867,12 @@ void test_the_record_keeps_no_identity_values()
 		"[ro.serialno]: [" + made_up_serial + "]\n",
 		"[persist.sys.timezone]: [" + made_up_zone + "]\n",
 		"eth0: link up, address " + made_up_address + "\n",
+		"bluetooth: controller " + made_up_bluetooth_address + " up\n",
+		/* The runtime's own messages about the installation's Bluetooth
+		 * values: constant text, which no value is part of. */
+		"Kernarium: made the installation's Bluetooth values\n",
+		"Kernarium: the Bluetooth values cannot be kept; this start uses "
+		"values it will not keep\n",
 		"unrelated: 05:04:50 dead:beef::1 12:34:56 serial OTHERSERIAL99 "
 		"zone Other/Elsewhere\n",
 		"the last: " + made_up_key,
@@ -780,6 +892,10 @@ void test_the_record_keeps_no_identity_values()
 		has(record, "[ro.serialno]: [<masked>]\n") &&
 		has(record, "[persist.sys.timezone]: [<time zone>]\n") &&
 		has(record, "eth0: link up, address <address>\n") &&
+		has(record, "bluetooth: controller <address> up\n") &&
+		has(record, "Kernarium: made the installation's Bluetooth values\n") &&
+		has(record, "Kernarium: the Bluetooth values cannot be kept; this "
+			    "start uses values it will not keep\n") &&
 		has(record, "the last: <masked>"),
 		"the output was not kept with its values masked: " + record);
 	/* What is not an identity value stays: a time of day, an IPv6 address,
@@ -1265,9 +1381,9 @@ std::vector<std::vector<std::string>> history_rows(const std::string &slot)
 
 /* A row's figures from the span on: span frames gap thermal pressure
  * compressed internal reliefs shed renewals largest cpu vcpu perf mhz
- * energy. */
+ * energy underruns throttle/raise. */
 constexpr std::size_t span_word = 11;
-constexpr std::size_t row_words = span_word + 16;
+constexpr std::size_t row_words = span_word + 18;
 
 std::vector<std::string> run_words(const std::vector<std::string> &row)
 {
@@ -1297,7 +1413,7 @@ void test_memory_terms()
 		has(first, "\nhistory seconds footprint available guest gpu "
 			"graphics cache heaps malloc other span frames gap thermal "
 			"pressure compressed internal reliefs shed renewals largest "
-			"cpu vcpu perf mhz energy\n") &&
+			"cpu vcpu perf mhz energy underruns throttle/raise\n") &&
 		count_of(first, "\nh ") == 1,
 		"the first checkpoint has no terms: " + first);
 	/* Enough checkpoints to fill both histories, which then stay at their
@@ -1421,7 +1537,11 @@ uml::runtime::RunFigures stepped_figures(bool) noexcept
 		uml::runtime::RunFigures::host | uml::runtime::RunFigures::cache |
 		uml::runtime::RunFigures::largest | uml::runtime::RunFigures::cpu |
 		uml::runtime::RunFigures::carriers | uml::runtime::RunFigures::usage |
-		uml::runtime::RunFigures::cycle_count;
+		uml::runtime::RunFigures::cycle_count | uml::runtime::RunFigures::audio |
+		uml::runtime::RunFigures::background;
+	figures.audio_underruns = 3 * step;
+	figures.throttle_ns = 40'000'000ULL * step;
+	figures.raise_ns = 25'000'000ULL * step;
 	figures.flushes = 1000 + 10 * step;
 	figures.longest_gap_ns = (step == spike_step ? 900 : 20) * 1'000'000ULL;
 	figures.thermal = static_cast<std::uint8_t>(step % 4);
@@ -1464,7 +1584,10 @@ void test_run_figures_in_a_row()
 	uml::runtime::set_run_figures_reader(&scripted_figures);
 	F first;
 	first.sources = F::frames | F::host | F::cache | F::largest | F::cpu |
-		F::carriers | F::usage | F::cycle_count;
+		F::carriers | F::usage | F::cycle_count | F::audio | F::background;
+	first.audio_underruns = 5;
+	first.throttle_ns = 1'000'000'000ULL;
+	first.raise_ns = 700'000'000ULL;
 	first.flushes = 1000;
 	first.thermal = 1;
 	first.pressure = 0;
@@ -1496,7 +1619,7 @@ void test_run_figures_in_a_row()
 	require(rows.size() == 1, "the begin wrote no row");
 	require((run_words(rows[0]) == std::vector<std::string>{"-", "-", "1",
 			"0", "12", "5000", "-", "-", "-", "150", "-", "-", "-", "-",
-			"-"}),
+			"-", "-", "-"}),
 		"the first row of a session has no interval to speak of");
 
 	/* The next checkpoint: 120 more frames, the longest gap 45 ms, a state a
@@ -1515,6 +1638,10 @@ void test_run_figures_in_a_row()
 	second.performance_ns = 10'400'000'000ULL;
 	second.cycles = 47'700'000'000ULL;
 	second.energy_nj = 31'800'000'000ULL;
+	second.audio_underruns = 12;
+	/* 3.5 s of throttle and 2.4 s of raise in the interval. */
+	second.throttle_ns = first.throttle_ns + 3'500'000'000ULL;
+	second.raise_ns = first.raise_ns + 2'400'000'000ULL;
 	script_set(second);
 	std::this_thread::sleep_for(std::chrono::milliseconds{20});
 	uml::runtime::checkpoint_session_memory();
@@ -1529,7 +1656,7 @@ void test_run_figures_in_a_row()
 	 * CPU time is 3000 MHz, and 11.8 J. */
 	require((run_words(row) == std::vector<std::string>{"120", "45", "2",
 			"1", "12", "5000", "1", "2", "3", "158", "5900", "5000", "74",
-			"3000", "11800"}),
+			"3000", "11800", "7", "3500/2400"}),
 		"a row did not say what the run did in its interval");
 
 	/* A source that has nothing to say is "-": here the host's state, the
@@ -1546,7 +1673,7 @@ void test_run_figures_in_a_row()
 	require(rows.size() == 3 &&
 		(run_words(rows[2]) == std::vector<std::string>{"60", "16", "-",
 			"-", "12", "5000", "-", "-", "-", "-", "2000", "1000", "-",
-			"-", "-"}),
+			"-", "-", "-", "-"}),
 		"absent sources were not left out of a row");
 
 	/* A counter that fell, as the carriers' time does when one ends, counts
@@ -1618,7 +1745,8 @@ void test_older_rows_sum_their_window()
 		const auto run = run_words(rows[n]);
 		require(run[0] == "10" && run[1] == "20" && run[10] == "100" &&
 			run[11] == "80" && run[12] == "60" && run[13] == "3000" &&
-			run[14] == "200", "a recent row is not one interval");
+			run[14] == "200" && run[15] == "3" && run[16] == "40/25",
+			"a recent row is not one interval");
 	}
 	/* The older rows are the checkpoints at multiples of the stride that
 	 * have left the recent history, newest last. */
@@ -1648,7 +1776,10 @@ void test_older_rows_sum_their_window()
 			run[10] == std::to_string(100 * memory_history_older_stride) &&
 			run[11] == std::to_string(80 * memory_history_older_stride) &&
 			run[12] == "60" && run[13] == "3000" &&
-			run[14] == std::to_string(200 * memory_history_older_stride),
+			run[14] == std::to_string(200 * memory_history_older_stride) &&
+			run[15] == std::to_string(3 * memory_history_older_stride) &&
+			run[16] == std::to_string(40 * memory_history_older_stride) +
+				"/" + std::to_string(25 * memory_history_older_stride),
 			"an older row did not sum its window: " + std::to_string(n) +
 			" " + slot);
 	}
@@ -1679,7 +1810,7 @@ uml::runtime::RunFigures huge_figures(bool) noexcept
 	const std::lock_guard guard{script.lock};
 	const std::uint64_t huge = std::uint64_t{1} << 60;
 	uml::runtime::RunFigures figures;
-	figures.sources = 0xff;
+	figures.sources = 0x1ff;
 	figures.flushes = huge / 1000 * (script.step + 1);
 	figures.longest_gap_ns = huge;
 	figures.thermal = 3;
@@ -1693,6 +1824,7 @@ uml::runtime::RunFigures huge_figures(bool) noexcept
 	figures.performance_ns = figures.cpu_ns;
 	figures.cycles = figures.cpu_ns;
 	figures.energy_nj = figures.cpu_ns;
+	figures.audio_underruns = figures.cpu_ns;
 	return figures;
 }
 
@@ -2635,6 +2767,18 @@ void test_camera_presentation()
 		count(slot, "video camera 1 ") == 1 &&
 		count(slot, "mount camera 1 ") == 1,
 		"a camera's earlier note was not replaced: " + slot);
+	/* The half turn the host applies to a camera's pictures is named next to
+	 * its connection's turn, and a camera with none says nothing. */
+	require(!has(slot, "hostturn"),
+		"a camera with no half turn names none: " + slot);
+	auto turned = camera_front_note();
+	turned.stated = turned.platformStated = 270;
+	turned.presentationTurn = 180;
+	uml::runtime::note_camera_presentation(turned);
+	slot = slot_of(read_file(path));
+	require(has(slot, " stated 270 turn 270 hostturn 180 earlier yes ") &&
+		count(slot, "mount camera 1 ") == 1,
+		"the half turn of a camera's pictures was not recorded: " + slot);
 	uml::runtime::note_camera_presentation(camera_front_note());
 	slot = slot_of(read_file(path));
 	require(has(slot, " first 1920x1440 stab standard\n") &&
@@ -2945,6 +3089,7 @@ int main(int argc, char **argv)
 		test_kept_output();
 		test_the_console_says_when_the_boot_finished();
 		test_boot_state();
+		test_the_record_names_the_boots_ramdisk();
 		test_boot_unobserved();
 		test_boot_state_per_session();
 		test_a_boot_quotes_only_its_own_output();
@@ -2981,6 +3126,8 @@ int main(int argc, char **argv)
 		test_host_fault();
 		test_size_bound_and_stall_slot();
 		test_unopenable_record();
+		/* Last: the reading is the process's, and stays. */
+		test_the_record_names_the_processs_signing();
 	} catch (const std::exception &error) {
 		std::fprintf(stderr, "session record test failed: %s\n",
 			error.what());

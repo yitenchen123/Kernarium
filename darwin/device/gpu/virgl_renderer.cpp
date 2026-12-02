@@ -58,11 +58,7 @@ constexpr auto defaultIdleTrim = std::chrono::milliseconds(1000);
 
 [[nodiscard]] std::optional<std::chrono::milliseconds> idleTrimInterval()
 {
-#ifdef UML_APP_STORE_RUNTIME
-    const char* const text = nullptr;
-#else
     const char* const text = std::getenv("UML_GPU_IDLE_TRIM_MS");
-#endif
     if (text == nullptr || *text == '\0')
         return defaultIdleTrim;
     char* end = nullptr;
@@ -103,6 +99,9 @@ FreedMemoryWatch guestFrees;
 // from any thread must not meet a renderer that is going.
 std::mutex deviceMemoryReadMutex;
 bool deviceMemoryReadable;
+/* The gate of the guest's requests is closed (setBackgroundHeld); guarded
+ * by deviceMemoryReadMutex. */
+bool deviceMemoryBackgroundHeld;
 
 #if !UML_GPU_SOFTWARE_RENDERER
 std::uint64_t deviceMemoryPoolUsage(void* data) noexcept
@@ -161,8 +160,7 @@ void deviceMemoryAccounted(
 }
 #endif
 
-/* The capability report is a diagnostic an App Store runtime does not carry. */
-#ifndef UML_APP_STORE_RUNTIME
+/* The capability report is a diagnostic, off unless the variable is 1. */
 [[nodiscard]] bool capabilityReportEnabled() noexcept
 {
     const char* value = std::getenv("UML_GPU_CAPABILITY_REPORT");
@@ -258,7 +256,6 @@ void reportCapset(
         "UML_GPU_CAPSET_END|id=" + std::to_string(identifier) +
         "|chunks=" + std::to_string(chunks) + "\n");
 }
-#endif
 
 void unavailableGlEntryPoint()
 {
@@ -469,7 +466,6 @@ VirglRenderer::VirglRenderer()
                     return released;
                 });
         }
-#ifndef UML_APP_STORE_RUNTIME
         if (capabilityReportEnabled()) {
             // vrend asks for 4.6 first, the core context this provider serves.
             reportContextProbe(provider_->probeContext(4, 6));
@@ -479,7 +475,6 @@ VirglRenderer::VirglRenderer()
             reportCapset(venusCapsetId, capset(venusCapsetId));
 #endif
         }
-#endif
     } catch (...) {
         {
             std::lock_guard lock(deviceMemoryReadMutex);
@@ -542,10 +537,22 @@ std::optional<VirglRenderer::DeviceMemory> VirglRenderer::deviceMemory() noexcep
     };
 }
 
+void VirglRenderer::setBackgroundHeld(bool held) noexcept
+{
+    std::lock_guard lock(deviceMemoryReadMutex);
+    deviceMemoryBackgroundHeld = held;
+}
+
+bool VirglRenderer::backgroundHeld() noexcept
+{
+    std::lock_guard lock(deviceMemoryReadMutex);
+    return deviceMemoryBackgroundHeld;
+}
+
 std::uint64_t VirglRenderer::reclaimCachedMemory() noexcept
 {
     std::lock_guard lock(deviceMemoryReadMutex);
-    if (!deviceMemoryReadable || !deviceMemoryPool)
+    if (!deviceMemoryReadable || !deviceMemoryPool || deviceMemoryBackgroundHeld)
         return 0;
     return deviceMemoryPool->reclaim();
 }
@@ -848,6 +855,42 @@ int VirglRenderer::transferResource(
             offset,
             nullptr,
             0));
+}
+
+int VirglRenderer::transferResourceFromBytes(
+    std::uint32_t resourceId,
+    std::uint32_t contextId,
+    std::uint32_t level,
+    std::uint32_t stride,
+    std::uint32_t layerStride,
+    const Box& box,
+    std::span<const std::uint8_t> bytes) noexcept
+{
+    noteContextActivity(contextId);
+    virgl_box transferBox {
+        .x = box.x,
+        .y = box.y,
+        .z = box.z,
+        .w = box.width,
+        .h = box.height,
+        .d = box.depth,
+    };
+    /* The renderer reads the transfer's source through the vector. */
+    iovec vector {
+        .iov_base = const_cast<std::uint8_t*>(bytes.data()),
+        .iov_len = bytes.size(),
+    };
+    return checkGlDispatchResult(
+        virgl_renderer_transfer_write_iov(
+            resourceId,
+            contextId,
+            static_cast<int>(level),
+            stride,
+            layerStride,
+            &transferBox,
+            0,
+            &vector,
+            1));
 }
 
 int VirglRenderer::readResourceRectangle(

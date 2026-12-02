@@ -18,6 +18,11 @@ Android release (--android-release):
     below .build/android/releases (install-release.py), whose own layout names
     the digest: a manifest that says accepted over another disk fails. The
     manifests and layouts are read refusing a repeated JSON key;
+  - the Magisk root files (a root/ directory and the manifest's root record)
+    are the accepted release's: a staged or packaged system with a record the
+    installed release lacks or differs from, without the record the installed
+    release has, or with a root/ file that is not the recorded one or that no
+    record declares, fails;
   - the Git object ID of every input path of the release
     (android/lineage-24/support/release/input-paths.tsv) equals the one the
     descriptor records. A changed input fails, naming the path and the commits
@@ -39,7 +44,7 @@ AOT artifact (--aot):
   - without an accepted descriptor (android/lineage-24/metadata/accepted-aot.env)
     an application that packages UmlArm64Aot.framework fails. The descriptor's
     archive field (LINEAGE24_ACCEPTED_AOT_ARCHIVES) is the one switch that lets
-    an App Store or TestFlight archive carry the component: a framework in an
+    an archive of Andarium's Release configuration carry the component: a framework in an
     archive while it is "no" fails, and so does an archive without one while
     it is "yes";
   - a packaged runtime framework whose load commands name UmlArm64Aot.framework
@@ -59,6 +64,23 @@ AOT artifact (--aot):
     partitions, the library list) equals what it was built with: a changed
     one is pending, as for the other artifacts.
 
+Acknowledgements (--acknowledgements, with --aot):
+  - an application that packages the AOT component, or an archive that may,
+    lists the notices of the accepted AOT artifact: the Acknowledgements
+    resource (the application's own copy with --app, else the work tree's)
+    records the SHA-256 of the licences.json it was generated from, and that
+    is the one the installed accepted artifact states, and its entry for the
+    translated libraries (title, notice texts, parent and required framework)
+    is the entry the generator renders from that licences.json. A list
+    generated from another artifact's notices, one that records none, or one
+    whose notices were edited, fails, and the message names the generator
+    (Andarium/scripts/acknowledgements.py). The generator needs the
+    dependency sources and the installed artifact; this check needs the
+    installed artifact alone. No decision covers it: the list is the
+    application's own statement of its licences. With the artifact not
+    installed, nothing can be compared and that fails too, though the
+    artifact's pending tools finding stays one a decision may cover.
+
 The inputs, the descriptors and the files the checks read must be clean in the
 work tree: an uncommitted change would be archived without a commit that
 records it.
@@ -72,8 +94,8 @@ covers nothing, so it cannot carry over to a later release. A dirty input, a
 staged or packaged artifact that is not the accepted one and a kernel that is
 not the descriptor's are never covered.
 
-Andarium's AppStore and TestFlight configurations run it as a build phase
-before check-app-store-bundle.py.
+Andarium's Release configuration runs it as a build phase when the action is an
+archive; any other build is not checked.
 """
 
 from __future__ import annotations
@@ -85,20 +107,25 @@ import gzip
 import hashlib
 import os
 import re
+import stat
 import struct
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parents[1]
-for _tools in ("kernel/common/artifacts", "android/lineage-24/tools", "tools/aot"):
+for _tools in ("kernel/common/artifacts", "android/lineage-24/tools", "tools/aot", "Andarium/scripts"):
     sys.path.insert(0, str(HERE / _tools))
+import acknowledgements as acknowledgements_generator  # noqa: E402
 import contract_checks  # noqa: E402
+import magisk_image  # noqa: E402
 import release_artifact  # noqa: E402
 import release_inputs  # noqa: E402
+import runtime_release_identity  # noqa: E402
 
 DECISION_ENV = "PENDING_INPUTS_DECISION"
 ANDROID_DESCRIPTOR = "android/lineage-24/metadata/accepted-release.env"
 INPUT_TREES_KEY = "LINEAGE24_ACCEPTED_INPUT_TREES"
+ROOT_RECORD_KEY = "LINEAGE24_ACCEPTED_ROOT_RECORD_SHA256"
 UNSIGNED_PROOF = "unsigned-proof"
 STAGED_SYSTEM = ".build/andarium-system"
 # Where install-release.py installs a release, below the work tree.
@@ -108,10 +135,19 @@ INSTALLED_AOT = ".build/android/aot"
 AOT_NAME = "UmlArm64Aot"
 PACKAGED_AOT = f"Frameworks/{AOT_NAME}.framework/{AOT_NAME}"
 AOT_SECTION = ("__TEXT", "__text")
+# The Acknowledgements resource, in the work tree and in the application, and
+# the keys under which it records the licences it was generated from
+# (Andarium/scripts/acknowledgements.py, which tests tie to these).
+ACKNOWLEDGEMENTS = "Andarium/Andarium/Shared/Acknowledgements.json"
+BUNDLED_ACKNOWLEDGEMENTS = "Acknowledgements.json"
+ACKNOWLEDGEMENTS_FROM = "generated_from"
+ACKNOWLEDGEMENTS_LICENCES = "aot_licences_sha256"
+ACKNOWLEDGEMENTS_GENERATOR = "Andarium/scripts/acknowledgements.py"
 PACKAGED_SYSTEM = "andarium-system"
 MANIFEST = "release-manifest.json"
 LAYOUT = "guest/partition-layout.json"
 SYSTEM_DISK = "guest/system.img"
+ROOT_DIRECTORY = "root"
 ELF_SECTION = ("__TEXT", "__uml_elf")
 # The build user and host build-kernel.sh gives every kernel; any other pair in
 # a banner is the builder's own account and machine.
@@ -300,8 +336,41 @@ def descriptor_of(repo, relative):
 # ---------------------------------------------------------------- Android --
 
 
+def is_link_or_file(path):
+    """The path exists and is not a real directory: a link (whatever it points to)
+    or a file. A missing path is not."""
+    try:
+        return not stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def real_directories(report, base, label, relatives):
+    """Each of `relatives` below `base` ("" is `base` itself) is a real directory,
+    checked before any is read: a link stays behind when a tree is moved, whatever it
+    holds now. A directory that is missing is left to the check that reads it."""
+    for relative in relatives:
+        path = base / relative
+        if is_link_or_file(path):
+            report.error(
+                f"{label} {f'has a {relative}/ that is' if relative else 'is'} not a real directory",
+                f"{path} is a link or a file: stage the accepted release with "
+                "Andarium/scripts/stage-system-image.py and package that",
+            )
+            return False
+    return True
+
+
+def real_system_directories(report, system, label):
+    """The system directory and the two directories the checks read below it
+    (guest/ and boot/) are real directories."""
+    return real_directories(report, system, label, ("", "guest", "boot"))
+
+
 def check_staged_system(report, release_id, descriptor, system, label):
     """The staged or packaged system is the accepted release; returns its manifest."""
+    if not real_system_directories(report, system, label):
+        return None
     manifest_path = system / MANIFEST
     if not manifest_path.is_file():
         report.error(
@@ -377,16 +446,19 @@ def check_packaged_disk(report, staged, packaged, release_id, expected):
         )
 
 
-def installed_disk_digest(repo, report, descriptor, release_id):
-    """The system disk digest of the accepted release as installed below the
-    work tree, which the accepted descriptor selects by its directory name, or
-    None after reporting why there is none. The staged and the packaged disk
-    are tied to it, not to a digest their own layout names."""
+def installed_release(repo, report, descriptor, release_id):
+    """The system disk digest and the Magisk root record (None for a release
+    without root files) of the accepted release as installed below the work
+    tree, which the accepted descriptor selects by its directory name, or None
+    after reporting why there is none. The staged and the packaged disk and root
+    files are tied to it, not to a digest their own layout or manifest names."""
     name = descriptor.get("LINEAGE24_ACCEPTED_DIRECTORY_NAME")
     if not name or "/" in name or name in (".", ".."):
         report.error("the accepted descriptor names no release directory", ANDROID_DESCRIPTOR)
         return None
     installed = repo / INSTALLED_RELEASES / name
+    if not real_directories(report, installed, "the installed accepted release", ("guest",)):
+        return None
     try:
         manifest = read_json(installed / MANIFEST)
         digest = read_json(installed / LAYOUT)["system_disk"]["sha256"]
@@ -411,7 +483,109 @@ def installed_disk_digest(repo, report, descriptor, release_id):
             f"{installed / LAYOUT}: system_disk.sha256 must be 64 lowercase hexadecimal digits",
         )
         return None
-    return digest
+    if not root_binding_holds(report, descriptor, manifest, installed / MANIFEST):
+        return None
+    return digest, manifest.get("root")
+
+
+def root_binding_holds(report, descriptor, manifest, installed):
+    """The accepted descriptor and the installed release agree on the root files. A
+    schema 6 or 7 descriptor names none, so the release has no root record; a schema
+    8 descriptor names the digest of its root record, or none. Without this a
+    release with root files and one without would both pass under one descriptor."""
+    schema = descriptor.get("LINEAGE24_ACCEPTED_SCHEMA", "")
+    bound = descriptor.get(ROOT_RECORD_KEY)
+    if not schema.isdigit():
+        report.error("the accepted descriptor names no schema", ANDROID_DESCRIPTOR)
+        return False
+    if int(schema) < magisk_image.ROOT_SCHEMA:
+        if bound is None and "root" not in manifest:
+            return True
+        report.error(
+            f"the accepted descriptor is schema {schema}, which admits no root files, but "
+            f"{'it binds a root record' if bound is not None else 'the installed release carries one'}",
+            f"{ANDROID_DESCRIPTOR} and {installed}: a release with root files is accepted by a "
+            f"schema {magisk_image.ROOT_SCHEMA} descriptor",
+        )
+        return False
+    if bound is None:
+        report.error(
+            f"the accepted descriptor is schema {schema} and binds no root record",
+            f"{ANDROID_DESCRIPTOR} must name {ROOT_RECORD_KEY}: the digest of the reviewed root "
+            "record, or none",
+        )
+        return False
+    if bound != magisk_image.root_record_digest(manifest.get("root")):
+        report.error(
+            "the installed root record is not the one the accepted descriptor binds",
+            f"{installed} and {ANDROID_DESCRIPTOR} ({ROOT_RECORD_KEY}) disagree: install "
+            "the accepted release again",
+        )
+        return False
+    return True
+
+
+def check_root_files(report, system, manifest, expected, label):
+    """The Magisk root files of a staged or packaged system are the accepted
+    release's: the manifest's root record is the installed release's (`expected`,
+    None when it has none), every root file hashes to it, and root/ holds
+    nothing else."""
+    record = manifest.get("root")
+    held = system / ROOT_DIRECTORY
+    if expected is None:
+        if record is not None:
+            report.error(
+                f"{label} carries Magisk root files the accepted release does not",
+                f"{system / MANIFEST} has a root record; stage the accepted release with "
+                "Andarium/scripts/stage-system-image.py",
+            )
+        elif held.exists() or held.is_symlink():
+            report.error(
+                f"{label} holds a root/ its manifest records no root files for",
+                f"{held} is not part of the accepted release",
+            )
+        return
+    if record != expected:
+        report.error(
+            f"{label} {'lacks' if record is None else 'records root files that differ from'} "
+            "the Magisk root files of the accepted release",
+            f"{system / MANIFEST}: stage the accepted release with Andarium/scripts/stage-system-image.py",
+        )
+        return
+    try:
+        files = {item["path"]: item["sha256"] for item in (record["boot_image"], record["apk"])}
+    except (KeyError, TypeError) as error:
+        report.error(f"{label} has an unreadable root record", str(error))
+        return
+    try:
+        mode = os.lstat(held).st_mode
+    except OSError:
+        mode = None
+    if mode is None or stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+        report.error(
+            f"{label} has a root/ that is not a real directory",
+            f"{held} is missing, a link or a file; the accepted release's root files are two files in a "
+            "real root/ directory",
+        )
+        return
+    names = {PurePosixPath(relative).name for relative in files}
+    for relative, digest in sorted(files.items()):
+        path = system / relative
+        try:
+            regular = stat.S_ISREG(os.lstat(path).st_mode)
+        except OSError:
+            regular = False
+        if not regular or sha256_file(path) != digest:
+            report.error(
+                f"{label} has a root file that is not the accepted release's: {relative}",
+                f"{path} is missing, not a regular file, or does not hash to the record's digest",
+            )
+    extra = sorted(set(os.listdir(held)) - names)
+    if extra:
+        report.error(
+            f"{label} holds root files the accepted release does not",
+            *(f"{held / name}" for name in extra),
+        )
 
 
 def check_staged_disk(report, staged, label, expected):
@@ -455,6 +629,16 @@ def input_findings(recorded, paths, current):
     return findings
 
 
+def is_accepted(manifest, release_id):
+    """A manifest that says it is the accepted release: the other cases (a proof,
+    another release) are reported as what they are, not checked for their files."""
+    return (
+        manifest is not None
+        and manifest.get("acceptance") == "accepted"
+        and manifest.get("release_id") == release_id
+    )
+
+
 def check_android(repo, report, staged_root, app):
     try:
         descriptor = descriptor_of(repo, ANDROID_DESCRIPTOR)
@@ -465,12 +649,15 @@ def check_android(repo, report, staged_root, app):
         return
     label = f"the Android release {release_id}"
 
-    expected = installed_disk_digest(repo, report, descriptor, release_id)
+    installed = installed_release(repo, report, descriptor, release_id)
+    expected = installed[0] if installed is not None else None
     staged = staged_root
     staged_manifest = check_staged_system(
         report, release_id, descriptor, staged, f"the staged system ({label})")
     if staged_manifest is not None and expected is not None:
         check_staged_disk(report, staged, f"the staged system ({label})", expected)
+    if installed is not None and is_accepted(staged_manifest, release_id):
+        check_root_files(report, staged, staged_manifest, installed[1], f"the staged system ({label})")
     if app is not None:
         packaged = app / PACKAGED_SYSTEM
         packaged_manifest = check_staged_system(
@@ -481,6 +668,9 @@ def check_android(repo, report, staged_root, app):
             and packaged_manifest.get("release_id") == release_id
         ):
             check_packaged_disk(report, staged, packaged, release_id, expected)
+        if installed is not None and is_accepted(packaged_manifest, release_id):
+            check_root_files(
+                report, packaged, packaged_manifest, installed[1], f"the packaged system ({label})")
 
     recorded_text = descriptor.get(INPUT_TREES_KEY)
     if recorded_text is None:
@@ -530,13 +720,23 @@ def check_blob_release(report, app, blob):
     ID, manifest digest and system partition digest) is the release it boots,
     which the staged system's own files state. Anything else would archive an
     application that silently runs without it."""
+    if any(is_link_or_file(app / PACKAGED_SYSTEM / relative) for relative in ("", "guest")):
+        # A link to the packaged system is reported by the Android check, which
+        # runs only with --android-release; nothing is read through it here.
+        report.error(
+            "the packaged AOT blob cannot be compared with the packaged system",
+            f"{app / PACKAGED_SYSTEM} or its guest/ is a link or a file, not a real directory",
+        )
+        return
     try:
         _, _, named = release_artifact.parse_blob_header(blob[:release_artifact.BLOB_HEADER_BYTES])
-        booted = release_artifact.release_identity(app / PACKAGED_SYSTEM)
-    except release_artifact.ArtifactError as error:
+        # The identity the launcher states: the manifest's own digest, and for
+        # a staged proof the staged-from manifest's as well.
+        booted = runtime_release_identity.read_identity(app / PACKAGED_SYSTEM)
+    except (release_artifact.ArtifactError, runtime_release_identity.IdentityError) as error:
         report.error("the packaged AOT blob cannot be compared with the packaged system", str(error))
         return
-    differing = [key for key in release_artifact.RELEASE_KEYS if named[key] != booted[key]]
+    differing = runtime_release_identity.differing(booted, named)
     if differing:
         report.error(
             "the packaged AOT blob was not made from the packaged system, so the application would run without it",
@@ -546,7 +746,67 @@ def check_blob_release(report, app, blob):
         report.note("the packaged AOT blob is made from the packaged system")
 
 
-def check_aot(repo, report, app):
+def check_acknowledgements(repo, report, app, installed, description, label):
+    """The Acknowledgements the application lists were generated from the
+    notices of the accepted AOT artifact installed at `installed`, whose
+    licences.json digest `description` (the verified artifact.json) states:
+    the digest is the one recorded, and the entry that lists the translated
+    libraries' notices is the one the generator renders from that licences.json,
+    text and visibility fields alike."""
+    resource = app / BUNDLED_ACKNOWLEDGEMENTS if app is not None else repo / ACKNOWLEDGEMENTS
+    regenerate = (
+        f"regenerate the list with {ACKNOWLEDGEMENTS_GENERATOR} (it reads the dependency sources "
+        f"that dependencies/prepare.sh verifies and the accepted AOT artifact installed below "
+        f"{INSTALLED_AOT}), then commit it")
+    try:
+        document = read_json(resource)
+    except (OSError, ValueError) as error:
+        report.error(
+            "the Acknowledgements cannot be compared with the notices of the accepted AOT artifact",
+            f"{resource} is unreadable: {error}")
+        return
+    generated = document.get(ACKNOWLEDGEMENTS_FROM)
+    recorded = generated.get(ACKNOWLEDGEMENTS_LICENCES) if isinstance(generated, dict) else None
+    if not isinstance(recorded, str):
+        report.error(
+            "the Acknowledgements record no digest of the AOT notices they were generated from",
+            f"{resource} has no {ACKNOWLEDGEMENTS_FROM}.{ACKNOWLEDGEMENTS_LICENCES}", regenerate)
+        return
+    expected = description["files"]["licences.json"]
+    if recorded != expected:
+        report.error(
+            f"the Acknowledgements list the notices of another AOT artifact than {label}",
+            f"{resource} was generated from licences.json {short(recorded)}; "
+            f"the accepted artifact's is {short(expected)}", regenerate)
+        return
+    # The digest says which artifact the list came from, not that the text it
+    # shows is that artifact's: the entry itself is compared.
+    try:
+        wanted = acknowledgements_generator.translated_project(
+            acknowledgements_generator.notices_of(read_json(installed / "licences.json")))
+    except (OSError, ValueError, acknowledgements_generator.Problem) as error:
+        report.error(f"the notices of {label} cannot be listed in the Acknowledgements", str(error))
+        return
+    projects = document.get("projects")
+    found = [project for project in projects if isinstance(project, dict)
+             and project.get("id") == wanted["id"]] if isinstance(projects, list) else []
+    if len(found) != 1:
+        report.error(
+            f"the Acknowledgements have {'no' if not found else 'more than one'} "
+            f"{wanted['id']} entry for the notices of {label}",
+            f"{resource} lists {len(found)}; the list has exactly one", regenerate)
+        return
+    if found[0] != wanted:
+        differing = sorted(key for key in set(found[0]) | set(wanted) if found[0].get(key) != wanted.get(key))
+        report.error(
+            f"the Acknowledgements' {wanted['id']} entry is not the one the notices of {label} produce",
+            f"{resource} differs from licences.json {short(expected)} in: {', '.join(differing)}",
+            regenerate)
+        return
+    report.note(f"the Acknowledgements list the notices of {label}")
+
+
+def check_aot(repo, report, app, acknowledgements=False):
     descriptor_path = repo / release_artifact.ACCEPTED_DESCRIPTOR
     accepted = None
     if descriptor_path.exists():
@@ -626,6 +886,13 @@ def check_aot(repo, report, app):
                 f"{label} is not installed, so its tools cannot be compared with this commit",
                 f"expected at {INSTALLED_AOT}/{release_directory} (install-release.py --aot-artifact)",
             )
+            if acknowledgements:
+                # What the list ought to carry is read from the installed
+                # artifact: without it nothing is compared, which no decision
+                # about the artifact's tools covers.
+                report.error(
+                    f"the Acknowledgements cannot be compared with the notices of {label}: it is not installed",
+                    f"expected at {INSTALLED_AOT}/{release_directory} (install-release.py --aot-artifact)")
         return
     try:
         description = release_artifact.verify(
@@ -633,6 +900,8 @@ def check_aot(repo, report, app):
     except release_artifact.ArtifactError as error:
         report.error(f"the installed AOT artifact is not the accepted one: {error}")
         return
+    if acknowledgements and (packaged or archives):
+        check_acknowledgements(repo, report, app, installed, description, label)
     changed = release_artifact.generator_changes(description, repo)
     if not changed:
         report.note(f"{label}: its generator inputs are the ones on this commit")
@@ -966,12 +1235,17 @@ def main(argv=None):
                         help="check an accepted kernel bundle (repeatable)")
     parser.add_argument("--aot", action="store_true",
                         help="check the AOT artifact and, with --app, the framework that packages it")
+    parser.add_argument("--acknowledgements", action="store_true",
+                        help="with --aot, check that the Acknowledgements list the notices "
+                             "of the accepted AOT artifact")
     parser.add_argument("--decision", default=None,
                         help=f"the release IDs the user decided to ship as they are "
                              f"(default: ${DECISION_ENV})")
     options = parser.parse_args(argv)
     if not options.android_release and not options.kernel and not options.aot:
         parser.error("name an artifact: --android-release, --kernel or --aot")
+    if options.acknowledgements and not options.aot:
+        parser.error("--acknowledgements compares with the AOT artifact: name --aot too")
 
     repo = options.repository.resolve()
     decisions = parse_decisions(
@@ -993,6 +1267,8 @@ def main(argv=None):
     if options.aot:
         covered += [release_artifact.ACCEPTED_DESCRIPTOR, ANDROID_DESCRIPTOR,
                     *release_artifact.GENERATOR_INPUTS]
+        if options.acknowledgements:
+            covered.append(ACKNOWLEDGEMENTS)
     for name in options.kernel:
         kernel = KERNELS[name]
         covered += [kernel["descriptor"], kernel["metadata"], *kernel["series"], *kernel["fragments"]]
@@ -1015,7 +1291,7 @@ def main(argv=None):
     for name in options.kernel:
         check_kernel(repo, report, name, options.app)
     if options.aot:
-        check_aot(repo, report, options.app)
+        check_aot(repo, report, options.app, options.acknowledgements)
     return report.finish()
 
 

@@ -197,7 +197,7 @@ class CaptureLanguageTests(unittest.TestCase):
         listing = io.StringIO()
         with contextlib.redirect_stdout(listing):
             self.assertEqual(self.script.main(["--list"]), 0)
-        for shot in ("snapshots", "snapshots-detail", "whatsnew-open"):
+        for shot in ("snapshots", "snapshots-detail", "whatsnew-open", "whatsnew-open-unsupported"):
             self.assertIn(f"{shot}\t", listing.getvalue())
 
 
@@ -228,43 +228,23 @@ class FeedbackShotTests(unittest.TestCase):
             self.assertIsNone(self.script.not_in_front("UDID", 7, shot))
 
     def test_the_other_shots_ask_nothing_of_the_build(self):
-        shot = next(shot for shot in self.script.SHOTS if not shot.feedback and not shot.tipjar)
+        shot = next(shot for shot in self.script.SHOTS if not shot.feedback)
         state = {"pid": 7, "screen": shot.screen, "state": "active"}
         with mock.patch.object(self.script, "alive", return_value=True), \
                 mock.patch.object(self.script, "app_state", return_value=state):
             self.assertIsNone(self.script.not_in_front("UDID", 7, shot))
 
 
-class TipJarShotTests(unittest.TestCase):
-    """The shots of Buy me tokens need a Preview built with it; any other Preview skips them."""
+class FeedbackInstallMethodShotTests(unittest.TestCase):
+    """The installation method's picker is captured closed (in the sheet's own shots) and open."""
 
-    def setUp(self):
-        self.script = load_script()
-        self.shots = [shot for shot in self.script.SHOTS if shot.tipjar]
-
-    def test_the_shots_are_listed_and_named_apart(self):
-        self.assertGreaterEqual(len(self.shots), 10)
-        self.assertTrue(all(shot.id.startswith("tipjar") for shot in self.shots))
-        self.assertEqual({shot.group for shot in self.shots}, {"Buy me tokens"})
-        self.assertFalse(any(shot.feedback for shot in self.shots))
-        ids = [shot.id for shot in self.script.SHOTS]
-        self.assertEqual(len(ids), len(set(ids)))
-
-    def test_a_preview_without_the_feature_is_no_reason_to_wait_and_is_named(self):
-        shot = self.shots[0]
-        state = {"pid": 7, "screen": shot.screen, "state": "active", "feedback": True}
-        with mock.patch.object(self.script, "alive", return_value=True), \
-                mock.patch.object(self.script, "app_state", return_value=state):
-            self.assertIn("TIP_", self.script.not_in_front("UDID", 7, shot))
-            state["tipjar"] = True
-            self.assertIsNone(self.script.not_in_front("UDID", 7, shot))
-
-    def test_a_feedback_shot_does_not_need_the_tip_jar(self):
-        shot = next(shot for shot in self.script.SHOTS if shot.feedback)
-        state = {"pid": 7, "screen": shot.screen, "state": "active", "feedback": True, "feedbackReady": True}
-        with mock.patch.object(self.script, "alive", return_value=True), \
-                mock.patch.object(self.script, "app_state", return_value=state):
-            self.assertIsNone(self.script.not_in_front("UDID", 7, shot))
+    def test_the_menu_is_captured_open_and_a_choice_in_the_block(self):
+        script = load_script()
+        shots = {shot.id: shot for shot in script.SHOTS if shot.id.startswith("feedback-install")}
+        self.assertEqual(set(shots), {"feedback-install-menu", "feedback-install-chosen"})
+        self.assertTrue(all(shot.feedback and shot.group == "Feedback" for shot in shots.values()))
+        self.assertEqual(shots["feedback-install-menu"].screen, "feedback-install-menu")
+        self.assertIn("Sideloadly", shots["feedback-install-menu"].description)
 
 
 class FeedbackMenuShotTests(unittest.TestCase):
