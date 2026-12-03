@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
+<plist version="0.9">
 <dict>
-	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
-	<true/>
-	<key>com.apple.developer.kernel.increased-memory-limit</key>
-	<true/>
+	<!-- Graft/Andarium no-EVA build: the two kernel capabilities below are
+	     deliberately absent so an ENTERPRISE certificate can sign the app.
+	     Upstream eva-optional (12-01) detects their absence and boots the
+	     largest guest the actual address space holds (1984 MiB tested on
+	     iPhone 15 Pro Max). Restoring them requires a paid Developer account. -->
+	<!-- com.apple.developer.kernel.extended-virtual-addressing : REMOVED -->
+	<!-- com.apple.developer.kernel.increased-memory-limit        : REMOVED -->
 </dict>
 </plist>
