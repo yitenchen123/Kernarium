@@ -20,7 +20,7 @@ on:
         default: "26.0"
       release_tag:
         description: "Kernarium release tag for prebuilt kernel + system image"
-        default: "1.0b15-release"
+        default: "andarium-1.2"
 
 permissions:
   contents: write
@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 360
     env:
       MIN_IOS: ${{ github.event.inputs.min_ios || '26.0' }}
-      REL_TAG: ${{ github.event.inputs.release_tag || '1.0b15-release' }}
+      REL_TAG: ${{ github.event.inputs.release_tag || 'andarium-1.2' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -261,6 +261,6 @@ jobs:
           gh release view andarium-ios26 -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create andarium-ios26 -R "$GITHUB_REPOSITORY" \
                  --title "Andarium for iOS 26 (min ${MIN_IOS}, no JIT)" \
-                 --notes "Recompiled from yitenchen123/Kernarium with IPHONEOS_DEPLOYMENT_TARGET=${MIN_IOS}. UNSIGNED IPA: sign with a paid Apple Developer account (needs increased-memory-limit + extended-virtual-addressing entitlements) before sideloading. Device verification pending." \
+                 --notes "Recompiled from yitenchen123/Kernarium with IPHONEOS_DEPLOYMENT_TARGET=${MIN_IOS}. UNSIGNED IPA: sign with any certificate; EVA entitlements removed for enterprise-cert compatibility (eva-optional boots the largest guest the address space holds). Uses 12-01 kernel + r33 AOT LineageOS image." \
                  --prerelease
           gh release upload andarium-ios26 Andarium-ios*.ipa Andarium-ios*.sha256 --clobber -R "$GITHUB_REPOSITORY" || true
